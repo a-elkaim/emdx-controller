@@ -1,0 +1,97 @@
+# Builds and publishes a GitHub release when a version tag (v1.2.3) is pushed: tests and
+# a Linux binary for x86_64 and arm64, then the release page with each archive and its
+# checksum. Running it by hand (Actions → Release → Run workflow) only builds: the
+# archives are kept as the run's artifacts, nothing is published.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write # to create the release and upload its files
+
+jobs:
+  build:
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          # The oldest supported runners: the binaries then run on any Linux with glibc 2.35+
+          - arch: x86_64
+            runner: ubuntu-22.04
+          - arch: aarch64
+            runner: ubuntu-22.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check that the tag matches the version in Cargo.toml
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          version=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)
+          if [ "${GITHUB_REF_NAME}" != "v${version}" ]; then
+            echo "::error::tag ${GITHUB_REF_NAME} doesn't match Cargo.toml version ${version} (expected v${version})"
+            exit 1
+          fi
+
+      - name: Install the build dependencies (D-Bus, for Bluetooth setup)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libdbus-1-dev pkg-config file
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --all-features --locked
+
+      # The oldest Rust the docs promise (rust-version in Cargo.toml) still builds it
+      - name: Check the minimum Rust version
+        if: matrix.arch == 'x86_64'
+        run: |
+          msrv=$(grep -m1 '^rust-version = ' Cargo.toml | cut -d'"' -f2)
+          rustup toolchain install "$msrv" --profile minimal
+          cargo +"$msrv" check --all-features --all-targets --locked
+
+      - name: Build
+        run: cargo build --release --all-features --locked
+
+      - name: Package
+        run: |
+          version=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)
+          name="emdx-${version}-${{ matrix.arch }}-linux"
+          mkdir "$name"
+          cp target/release/emdx README.md "$name/"
+          cp -r docs "$name/docs"
+          tar czf "$name.tar.gz" "$name"
+          sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+          # The binary must be for the architecture in its name
+          file "$name/emdx"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: emdx-${{ matrix.arch }}-linux
+          path: |
+            emdx-*.tar.gz
+            emdx-*.tar.gz.sha256
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: build
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+
+      - name: Publish the release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: emdx ${{ github.ref_name }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            emdx-*.tar.gz
+            emdx-*.tar.gz.sha256
