@@ -33,6 +33,9 @@ pub enum Behavior {
     /// The first orientation change is applied, but the session drops without an
     /// answer (a panel turning its screen)
     RotatesSlowly,
+    /// The first sleep time change is applied, but the session drops without an
+    /// answer (a display restarting a part of itself after joining the network)
+    DropsOnce,
 }
 
 pub type CommandLog = Arc<Mutex<Vec<(u8, Vec<u8>)>>>;
@@ -371,7 +374,8 @@ pub async fn start(pin: &str, behavior: Behavior) -> MockDisplay {
         display.terms_agreed.clone(),
     );
     let background = display.background.clone();
-    // Orientation: bit 0 portrait, bit 1 "already dropped a session over it"
+    // Orientation: bit 0 portrait, bit 1 "already dropped a session over it";
+    // bit 2: `DropsOnce` already dropped one
     let orientation: Arc<AtomicU8> = Arc::default();
     let (uploads, upload_fields) = (display.uploads.clone(), display.upload_fields.clone());
     let current_pin = display.current_pin.clone();
@@ -455,6 +459,13 @@ pub async fn start(pin: &str, behavior: Behavior) -> MockDisplay {
                         }
                         if behavior == Behavior::Silent {
                             continue;
+                        }
+                        if behavior == Behavior::DropsOnce
+                            && command == cmd::SLEEP_TIME
+                            && data.len() == 2
+                            && orientation.fetch_or(4, Ordering::SeqCst) & 4 == 0
+                        {
+                            return; // dropped unanswered, once
                         }
                         if behavior == Behavior::RotatesSlowly
                             && command == cmd::ORIENTATION

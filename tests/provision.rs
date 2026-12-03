@@ -248,3 +248,32 @@ async fn carries_on_when_the_display_drops_the_session_while_turning_its_screen(
         .count();
     assert_eq!(sets, 1, "{sent:?}");
 }
+
+#[tokio::test]
+async fn reconnects_and_carries_on_when_the_display_drops_the_session() {
+    let mock = common::start("123456", Behavior::DropsOnce).await;
+    let mut log = Vec::new();
+    let mut accept = |_: &str| -> anyhow::Result<bool> { Ok(true) };
+    let done = finish_phase(
+        "127.0.0.1",
+        mock.port,
+        &plan(),
+        timing(),
+        &mut |m| log.push(m.to_string()),
+        &mut accept,
+    )
+    .await
+    .unwrap();
+    assert_eq!(done.pin, "654321");
+    assert!(log.iter().any(|l| l.contains("reconnecting")), "{log:?}");
+    // The sleep time was sent again on the new session, and the rest still ran
+    let sent = mock.commands();
+    let sleeps = sent
+        .iter()
+        .filter(|(c, d)| *c == cmd::SLEEP_TIME && d.len() == 2)
+        .count();
+    assert_eq!(sleeps, 2, "{sent:?}");
+    assert!(sent
+        .iter()
+        .any(|(c, d)| *c == cmd::BATTERY && d == &[sub::SETUP_STATUS, 1]));
+}

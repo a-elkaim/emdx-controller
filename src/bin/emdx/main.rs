@@ -20,7 +20,7 @@ use clap::{Args, Parser, Subcommand};
 
 use emdx_controller::{
     cms, content, discovery, local_ip, mdc,
-    mdc::{Device, DEFAULT_CONNECT_TIMEOUT},
+    mdc::Device,
     placeholder, schedule, slideshow, wol,
 };
 
@@ -625,7 +625,6 @@ async fn run(cli: Cli) -> Result<()> {
                 }
                 Command::Status { device, all: false } => {
                     let device = device.target(display, &saved)?;
-                    emdx_controller::say!("🔄 Connecting to {}...", label(&device));
                     for line in status(&device).await? {
                         println!("{line}");
                     }
@@ -1036,10 +1035,7 @@ pub(crate) fn sleep_message(standby: Option<bool>) -> &'static str {
 
 async fn content_player(device: &Target, source: Option<PlayerSource>) -> Result<()> {
     use emdx_controller::mdc::content_player::name;
-    println!("🔄 Connecting to {}...", label(device));
-    let mut s = Device::new(&device.host, &device.pin)
-        .connect(DEFAULT_CONNECT_TIMEOUT)
-        .await?;
+    let mut s = settings::connect(device).await?;
     if let Some(source) = source {
         s.set_content_player(source.value()).await?;
     }
@@ -1092,9 +1088,7 @@ async fn discover(timeout: u64) -> Result<()> {
 }
 
 async fn status(device: &Target) -> Result<Vec<String>> {
-    let mut s = Device::new(&device.host, &device.pin)
-        .connect(DEFAULT_CONNECT_TIMEOUT)
-        .await?;
+    let mut s = settings::connect(device).await?;
     let mut lines = vec![format!(
         "Power:    {}",
         s.power_state().await.unwrap_or("Unknown")
@@ -1326,13 +1320,7 @@ pub(crate) async fn fill_screen_where(
     if !fill.iter().any(|&f| f) {
         return Ok(images);
     }
-    if let Some(mac) = &device.mac {
-        wol::wake(mac).await?;
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    }
-    let mut s = Device::new(&device.host, &device.pin)
-        .connect(DEFAULT_CONNECT_TIMEOUT)
-        .await?;
+    let mut s = settings::connect(device).await?;
     let portrait = s
         .portrait()
         .await
@@ -1382,13 +1370,11 @@ pub(crate) async fn push_schedule(
     name: &str,
     local_ip: Option<String>,
 ) -> Result<()> {
+    // Awake, and at its current address, before working out ours towards it
+    let device = &settings::reach(device).await?;
     let local_ip = local_ip.unwrap_or_else(|| local_ip::get_local_ip(Some(&device.host)));
     if local_ip.is_empty() {
         bail!("Could not determine a local IP address; pass --local-ip");
-    }
-    if let Some(mac) = &device.mac {
-        wol::wake(mac).await?;
-        tokio::time::sleep(Duration::from_secs(1)).await;
     }
     emdx_controller::say!("🔄 Sending the schedule to {}...", label(device));
     let switched = schedule::send(
@@ -1414,13 +1400,11 @@ pub(crate) async fn push_slideshow(
     name: &str,
     local_ip: Option<String>,
 ) -> Result<()> {
+    // Awake, and at its current address, before working out ours towards it
+    let device = &settings::reach(device).await?;
     let local_ip = local_ip.unwrap_or_else(|| local_ip::get_local_ip(Some(&device.host)));
     if local_ip.is_empty() {
         bail!("Could not determine a local IP address; pass --local-ip");
-    }
-    if let Some(mac) = &device.mac {
-        wol::wake(mac).await?;
-        tokio::time::sleep(Duration::from_secs(1)).await;
     }
     emdx_controller::say!("🔄 Sending the slideshow to {}...", label(device));
     let switched = slideshow::send(
@@ -1447,9 +1431,7 @@ pub(crate) async fn identification_image(
     title: &str,
     network: Option<(&str, String)>,
 ) -> Result<Vec<u8>> {
-    let mut s = Device::new(&device.host, &device.pin)
-        .connect(DEFAULT_CONNECT_TIMEOUT)
-        .await?;
+    let mut s = settings::connect(device).await?;
     let portrait = s.portrait().await.unwrap_or(true);
     let device_name = s.device_name().await.ok();
     let serial = s.serial_number().await.ok();
@@ -1488,14 +1470,11 @@ pub(crate) async fn push_image(
     ext: &str,
     local_ip: Option<String>,
 ) -> Result<()> {
+    // Awake, and at its current address, before working out ours towards it
+    let device = &settings::reach(device).await?;
     let local_ip = local_ip.unwrap_or_else(|| local_ip::get_local_ip(Some(&device.host)));
     if local_ip.is_empty() {
         bail!("Could not determine a local IP address; pass --local-ip");
-    }
-    if let Some(mac) = &device.mac {
-        emdx_controller::say!("🔄 Waking up the display...");
-        wol::wake(mac).await?;
-        tokio::time::sleep(Duration::from_secs(1)).await;
     }
     emdx_controller::say!("🔄 Sending the image to {}...", label(device));
     let image = cms::Image {

@@ -57,6 +57,24 @@ pub(crate) trait Probe {
     async fn check(&mut self, host: &str, pin: &str) -> Result<String>;
     /// The host's MAC, learned from the ARP cache (local network only).
     async fn mac_of(&mut self, host: &str) -> Option<String>;
+    /// Send a Wake-on-LAN packet.
+    async fn wake(&mut self, mac: &str) -> Result<()> {
+        wol::wake(mac).await
+    }
+    /// After waking: the pause between connection attempts, and how long to keep trying
+    fn wake_timing(&self) -> (Duration, Duration) {
+        (Duration::from_secs(3), Duration::from_secs(45))
+    }
+}
+
+/// The display refused the PIN (as opposed to not answering at all)
+fn refused_pin(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        matches!(
+            c.downcast_ref::<emdx_controller::mdc::MdcError>(),
+            Some(emdx_controller::mdc::MdcError::AuthFailed(_))
+        )
+    })
 }
 
 pub(crate) struct Network;
@@ -255,6 +273,7 @@ async fn verify_pin(
     opts: &Options,
     host: &str,
     mut pin: String,
+    mac: Option<&str>,
 ) -> Result<Option<String>> {
     // 6 digits before anything else: a malformed PIN would only count as a wrong one
     // on the display (and it blocks logins after a few)
@@ -268,12 +287,50 @@ async fn verify_pin(
     if !opts.verify {
         return Ok(Some(pin));
     }
+    // A sleeping display doesn't answer: wake it first when its MAC is known
+    // (waking one that is already awake does nothing)
+    let mut woken = false;
+    if let Some(mac) = mac {
+        con.say(&format!("⏰ Waking {host} first (Wake-on-LAN to {mac})..."));
+        match probe.wake(mac).await {
+            Ok(()) => woken = true,
+            Err(e) => con.say(&format!("⚠️  Couldn't send Wake-on-LAN: {e:#}")),
+        }
+    }
+    let (pause, patience) = probe.wake_timing();
     loop {
         con.say(&format!("🔄 Checking {host}..."));
-        match probe.check(host, &pin).await {
+        // Just woken: it may take a while to answer
+        let deadline = tokio::time::Instant::now() + patience;
+        let mut result = probe.check(host, &pin).await;
+        while woken
+            && matches!(&result, Err(e) if !refused_pin(e))
+            && tokio::time::Instant::now() < deadline
+        {
+            if let Err(e) = &result {
+                con.say(&format!("   no answer yet ({e:#}), retrying..."));
+            }
+            tokio::time::sleep(pause).await;
+            result = probe.check(host, &pin).await;
+        }
+        match result {
             Ok(device_name) => {
                 con.say(&format!("✅ Connected to \"{device_name}\""));
                 return Ok(Some(pin));
+            }
+            // Not answering: another PIN wouldn't help
+            Err(e) if opts.interactive && !refused_pin(&e) => {
+                con.say(&format!("❌ Could not connect: {e:#}"));
+                con.say(if woken {
+                    "   It didn't answer after Wake-on-LAN: check the IP address, or press its \
+                     power button (a display in deep sleep only wakes that way)."
+                } else {
+                    "   Check the IP address. A sleeping display must be woken first \
+                     (its power button, or `--mac` so emdx can wake it)."
+                });
+                if !confirm(con, "Try again?", true)? {
+                    return Ok(None);
+                }
             }
             Err(e) if opts.interactive => {
                 con.say(&format!("❌ Could not connect: {e:#}"));
@@ -290,7 +347,8 @@ async fn verify_pin(
             }
             Err(e) => bail!(
                 "could not connect to {host}: {e:#}\n   Nothing was saved. Check the IP and PIN \
-                 (a sleeping display must be woken first), or use --no-verify to save anyway."
+                 (a sleeping display is woken first when its MAC is known: give it with --mac), or use \
+                 --no-verify to save anyway."
             ),
         }
     }
@@ -474,7 +532,8 @@ async fn add_discovered(
         ),
         None,
     )?;
-    let Some(pin) = verify_pin(con, probe, opts, &d.host, pin).await? else {
+    // Found by the scan: it is awake
+    let Some(pin) = verify_pin(con, probe, opts, &d.host, pin, None).await? else {
         con.say(&format!("Skipped \"{name}\" (not saved)."));
         return Ok(None);
     };
@@ -545,7 +604,21 @@ async fn manual(
         None => cur_or(&cur.pin).context("--display-pin is required")?,
     };
 
-    let Some(pin) = verify_pin(con, probe, opts, &host, pin).await? else {
+    // Known before connecting, to wake it: given, saved under this name or for a
+    // display at this address, or in the ARP cache
+    let wake_mac = match (&opts.mac, &cur.mac) {
+        (Some(m), _) | (None, Some(m)) => Some(m.clone()),
+        (None, None) => match saved
+            .displays
+            .values()
+            .find(|e| e.host == host && e.mac.is_some())
+        {
+            Some(e) => e.mac.clone(),
+            None if opts.verify => probe.mac_of(&host).await,
+            None => None,
+        },
+    };
+    let Some(pin) = verify_pin(con, probe, opts, &host, pin, wake_mac.as_deref()).await? else {
         con.say("Nothing was saved.");
         return Ok(None);
     };
@@ -556,7 +629,8 @@ async fn manual(
         interactive,
         &host,
         opts.mac.as_deref(),
-        cur.mac.as_deref(),
+        // (the one that woke it, when it isn't in the ARP cache now)
+        cur.mac.as_deref().or(wake_mac.as_deref()),
     )
     .await?;
     store(
@@ -611,6 +685,9 @@ mod tests {
         checks: Vec<(String, String)>,
         /// The OS ARP cache: host → MAC
         arp: Vec<(&'static str, &'static str)>,
+        /// Asleep: checks fail ("No route to host") until a wake, then this many more
+        asleep: Option<usize>,
+        wakes: Vec<String>,
     }
 
     impl Probe for FakeNet {
@@ -619,11 +696,26 @@ mod tests {
         }
         async fn check(&mut self, host: &str, pin: &str) -> Result<String> {
             self.checks.push((host.into(), pin.into()));
+            match &mut self.asleep {
+                Some(_) if self.wakes.is_empty() => bail!("No route to host (os error 113)"),
+                Some(n) if *n > 0 => {
+                    *n -= 1;
+                    bail!("No route to host (os error 113)")
+                }
+                _ => {}
+            }
             if pin == self.good_pin {
                 Ok(format!("EMDX at {host}"))
             } else {
-                bail!("Authentication Failed: Incorrect PIN")
+                Err(emdx_controller::mdc::MdcError::AuthFailed("Incorrect PIN").into())
             }
+        }
+        async fn wake(&mut self, mac: &str) -> Result<()> {
+            self.wakes.push(mac.into());
+            Ok(())
+        }
+        fn wake_timing(&self) -> (Duration, Duration) {
+            (Duration::ZERO, Duration::from_secs(1))
         }
         async fn mac_of(&mut self, host: &str) -> Option<String> {
             self.arp
@@ -650,6 +742,8 @@ mod tests {
             good_pin: "123456",
             checks: Vec::new(),
             arp: Vec::new(),
+            asleep: None,
+            wakes: Vec::new(),
         }
     }
 
@@ -1059,5 +1153,69 @@ mod tests {
             ..ask
         };
         assert!(decide_mode(&conflict).is_err());
+    }
+
+    fn manual_flags(name: &'static str) -> Options {
+        Options {
+            name: Some(name.into()),
+            host: Some("192.168.1.34".into()),
+            display_pin: Some("123456".into()),
+            ..interactive()
+        }
+    }
+
+    #[tokio::test]
+    async fn manual_add_wakes_a_sleeping_display_whose_mac_is_saved_for_its_address() {
+        let mut con = Script::new(&[]);
+        let mut probe = net(vec![]);
+        probe.asleep = Some(2); // two more silent tries after the wake
+        let mut saved = CliConfig::default();
+        saved
+            .upsert(
+                "old",
+                DisplayEntry {
+                    host: "192.168.1.34".into(),
+                    pin: "123456".into(),
+                    mac: Some("B0:F2:F6:55:0D:0B".into()),
+                },
+                false,
+            )
+            .unwrap();
+        let (r, saves) = go(&mut con, &mut probe, &mut saved, &manual_flags("lobby")).await;
+        assert_eq!(r.unwrap(), ["lobby"]);
+        assert_eq!(saves, 1);
+        assert_eq!(probe.wakes, ["B0:F2:F6:55:0D:0B"]);
+        assert_eq!(probe.checks.len(), 3, "{:?}", probe.checks);
+        assert!(con.saw("Waking 192.168.1.34 first"));
+        assert!(!con.saw("Try another PIN?"));
+    }
+
+    #[tokio::test]
+    async fn manual_add_wakes_with_the_mac_from_the_arp_cache() {
+        let mut con = Script::new(&[]);
+        let mut probe = with_arp(net(vec![]), "192.168.1.34", "B0:F2:F6:55:0D:0B");
+        probe.asleep = Some(0);
+        let mut saved = CliConfig::default();
+        let (r, _) = go(&mut con, &mut probe, &mut saved, &manual_flags("lobby")).await;
+        assert_eq!(r.unwrap(), ["lobby"]);
+        assert_eq!(probe.wakes, ["B0:F2:F6:55:0D:0B"]);
+        assert_eq!(
+            saved.get("lobby").unwrap().mac.as_deref(),
+            Some("B0:F2:F6:55:0D:0B")
+        );
+    }
+
+    #[tokio::test]
+    async fn no_answer_without_a_mac_offers_to_try_again_not_another_pin() {
+        let mut con = Script::new(&["n"]); // try again? n
+        let mut probe = net(vec![]);
+        probe.asleep = Some(0); // never woken: never answers
+        let mut saved = CliConfig::default();
+        let (r, saves) = go(&mut con, &mut probe, &mut saved, &manual_flags("lobby")).await;
+        assert!(r.unwrap().is_empty());
+        assert_eq!(saves, 0);
+        assert!(probe.wakes.is_empty());
+        assert!(con.saw("Try again?"));
+        assert!(!con.saw("Try another PIN?"));
     }
 }

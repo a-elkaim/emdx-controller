@@ -162,6 +162,18 @@ pub async fn network_phase<L: Link>(
 /// How long one MDC command may take during setup (the app's read timeout)
 const SETUP_COMMAND_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// How many times one setup step is sent again after the display dropped the session
+const STEP_RETRIES: u32 = 3;
+
+/// The display went away mid-command (restarting its network or turning its screen),
+/// as opposed to answering with an error: worth reconnecting
+fn dropped(e: &mdc::MdcError) -> bool {
+    matches!(
+        e,
+        mdc::MdcError::Timeout(_) | mdc::MdcError::Closed | mdc::MdcError::Io(_) | mdc::MdcError::Tls(_)
+    )
+}
+
 /// Connect, retrying for `timing.mdc_connect_window` (the display may still be
 /// starting its network, or restarting a part of itself). A refused PIN is final;
 /// `gave_up` says what it means when the display never answers.
@@ -212,9 +224,12 @@ pub async fn finish_phase(
     progress(&format!("🔗 Connecting to {host} over the network..."));
     // The app waits up to 20 s for each answer; a display turning its screen to a new
     // orientation takes longer than emdx's usual 8 s
-    let device = Device::new(host, &plan.pin)
-        .with_port(port)
-        .with_command_timeout(SETUP_COMMAND_TIMEOUT);
+    let device_for = |pin: &str| {
+        Device::new(host, pin)
+            .with_port(port)
+            .with_command_timeout(SETUP_COMMAND_TIMEOUT)
+    };
+    let mut device = device_for(&plan.pin);
     let mut s = connect_with_retries(
         &device,
         timing,
@@ -223,10 +238,38 @@ pub async fn finish_phase(
     .await?;
 
     let result: Result<Finished> = async {
+        // A display that just joined the network sometimes drops the session (it
+        // restarts a part of itself, or turns its screen): reconnect and send the
+        // step again. Every step here sets a value, so sending it twice is harmless.
+        macro_rules! step {
+            ($what:expr, $call:expr) => {{
+                let mut retries = 0;
+                loop {
+                    match $call.await {
+                        Ok(v) => break v,
+                        Err(e) if dropped(&e) && retries < STEP_RETRIES => {
+                            retries += 1;
+                            progress(&format!(
+                                "⏳ The display dropped the connection ({e}); reconnecting..."
+                            ));
+                            s = connect_with_retries(
+                                &device,
+                                timing,
+                                concat!("the display stopped answering while ", $what),
+                            )
+                            .await?;
+                        }
+                        Err(e) => return Err(anyhow::Error::new(e).context($what)),
+                    }
+                }
+            }};
+        }
+
         progress("🕒 Setting the clock...");
-        s.set_clock(&chrono::Local::now().naive_local())
-            .await
-            .context("setting the clock")?;
+        step!(
+            "setting the clock",
+            s.set_clock(&chrono::Local::now().naive_local())
+        );
 
         let terms = match s.terms().await {
             Ok(terms) => terms,
@@ -235,8 +278,9 @@ pub async fn finish_phase(
                     "⚠️  Couldn't read the terms & conditions ({e}); carrying on without them"
                 ));
                 // Its answer may still come, in the large frame format, and be read
-                // as the answer to the next command: a fresh session can't mix them up
-                if matches!(e, mdc::MdcError::Timeout(_)) {
+                // as the answer to the next command: a fresh session can't mix them up.
+                // A dropped session needs one anyway.
+                if dropped(&e) {
                     // (replacing it drops the old one, which closes its socket)
                     s = connect_with_retries(
                         &device,
@@ -252,7 +296,7 @@ pub async fn finish_phase(
         if let (false, Some(url)) = (terms.agreed == Some(true), terms.url.as_deref()) {
             if accept_terms(url)? {
                 progress("📄 Accepting the terms & conditions...");
-                s.accept_terms().await.context("accepting the terms")?;
+                step!("accepting the terms", s.accept_terms());
                 terms_accepted = Some(true);
             } else {
                 progress("⚠️  Terms & conditions not accepted (nothing was sent)");
@@ -272,7 +316,7 @@ pub async fn finish_phase(
             Ok(()) => {}
             // Turning the screen can leave it silent for a while, or drop the
             // session: reconnect, check it took, carry on
-            Err(mdc::MdcError::Timeout(_) | mdc::MdcError::Closed | mdc::MdcError::Io(_)) => {
+            Err(e) if dropped(&e) => {
                 progress("⏳ The display is turning its screen; waiting for it to answer again...");
                 s = connect_with_retries(
                     &device,
@@ -280,10 +324,8 @@ pub async fn finish_phase(
                     "the display didn't answer again after changing its orientation",
                 )
                 .await?;
-                if s.portrait().await.ok() != Some(set.portrait) {
-                    s.set_portrait(set.portrait)
-                        .await
-                        .context("setting the orientation")?;
+                if step!("checking the orientation", s.portrait()) != set.portrait {
+                    step!("setting the orientation", s.set_portrait(set.portrait));
                 }
             }
             Err(e) => return Err(anyhow::Error::new(e).context("setting the orientation")),
@@ -302,43 +344,76 @@ pub async fn finish_phase(
         } else {
             progress(&format!("💤 Sleep after: {sleep_time}..."));
         }
-        s.set_sleep_time(sleep_time)
-            .await
-            .context("setting the sleep time")?;
+        step!("setting the sleep time", s.set_sleep_time(sleep_time));
         progress(if set.network_standby {
             "📶 Network standby: on..."
         } else {
             "📶 Network standby: off..."
         });
-        s.set_network_standby(set.network_standby)
-            .await
-            .context("setting network standby")?;
+        step!(
+            "setting network standby",
+            s.set_network_standby(set.network_standby)
+        );
         let (h, m) = set.daily_refresh;
         progress(&format!("🔁 Screen protection time: {h:02}:{m:02}..."));
-        s.set_daily_refresh(Some((h, m)))
-            .await
-            .context("setting the screen protection time")?;
+        step!(
+            "setting the screen protection time",
+            s.set_daily_refresh(Some((h, m)))
+        );
         let mut pin = plan.pin.clone();
         if let Some(new_pin) = &plan.new_pin {
             progress("🔑 Changing the PIN...");
-            s.set_pin(new_pin).await.context("changing the PIN")?;
+            match s.set_pin(new_pin).await {
+                Ok(()) => {}
+                // Dropped before its answer: the change may or may not have
+                // happened. The old PIN tells: still accepted, send it again;
+                // refused, it took.
+                Err(e) if dropped(&e) => {
+                    progress(&format!(
+                        "⏳ The display dropped the connection ({e}); reconnecting..."
+                    ));
+                    match connect_with_retries(
+                        &device,
+                        timing,
+                        "the display stopped answering while changing the PIN",
+                    )
+                    .await
+                    {
+                        Ok(again) => {
+                            s = again;
+                            s.set_pin(new_pin).await.context("changing the PIN")?;
+                        }
+                        Err(e) if format!("{e:#}").contains("MDC login failed") => {
+                            s = connect_with_retries(
+                                &device_for(new_pin),
+                                timing,
+                                "the display stopped answering after changing the PIN",
+                            )
+                            .await?;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                Err(e) => return Err(anyhow::Error::new(e).context("changing the PIN")),
+            }
             pin = new_pin.clone();
+            // Reconnections from now on log in with it
+            device = device_for(new_pin);
         }
         let rest: Result<()> = async {
             // The app's last setting before completing setup. Without it the display
             // downloads images sent over MDC but doesn't show them.
             progress("🖼  Selecting the mobile content player...");
-            s.set_content_player(mdc::content_player::MOBILE_CMS)
-                .await
-                .context("selecting the content player")?;
+            step!(
+                "selecting the content player",
+                s.set_content_player(mdc::content_player::MOBILE_CMS)
+            );
             progress("✅ Marking setup as complete...");
-            s.set_setup_done(true).await.context("completing setup")?;
+            step!("completing setup", s.set_setup_done(true));
             // Device name is the app's last step
             if let Some(name) = &plan.device_name {
                 progress(&format!("🏷  Naming the display \"{name}\"..."));
-                s.set_device_name(name)
-                    .await
-                    .context("setting the device name")?;
+                step!("setting the device name", s.set_device_name(name));
             }
             Ok(())
         }

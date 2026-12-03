@@ -17,10 +17,12 @@ use crate::{
     setup::{confirm, Terminal},
 };
 
-/// Connect, waking the display with Wake-on-LAN first if it doesn't answer
-/// (it drops off the network while asleep). A saved display that isn't at its
-/// saved address is looked for on the network by its MAC: the router may have
-/// given it a new IP, which is then saved.
+/// How long a display woken with Wake-on-LAN gets to answer, and how often it is tried
+const WAKE_PATIENCE: Duration = Duration::from_secs(45);
+const WAKE_POLL: Duration = Duration::from_secs(3);
+
+/// Connect, first making sure the display answers ([`reach`]: Wake-on-LAN, then a
+/// search of the network when it doesn't).
 pub(crate) async fn connect(device: &Target) -> Result<Session> {
     connect_at(device).await.map(|(s, _)| s)
 }
@@ -29,56 +31,160 @@ pub(crate) async fn connect(device: &Target) -> Result<Session> {
 /// found it at a new one).
 pub(crate) async fn connect_at(device: &Target) -> Result<(Session, String)> {
     emdx_controller::say!("🔄 Connecting to {}...", label(device));
-    let mut host = device.host.clone();
-    let mut dev = Device::new(&host, &device.pin);
-    match dev.connect(DEFAULT_CONNECT_TIMEOUT).await {
-        Ok(s) => Ok((s, host)),
-        Err(mdc::MdcError::AuthFailed(why)) => Err(login_failed(why)),
-        Err(first) => {
-            let Some(mac) = &device.mac else {
-                return Err(anyhow::Error::new(first)
-                    .context("the display didn't answer; is it asleep? (`emdx wake`)"));
-            };
-            // Awake at another address?
-            if let Some(moved) = find_moved(device).await {
-                host = moved;
-                dev = Device::new(&host, &device.pin);
-                match dev.connect(DEFAULT_CONNECT_TIMEOUT).await {
-                    Ok(s) => return Ok((s, host)),
-                    Err(mdc::MdcError::AuthFailed(why)) => return Err(login_failed(why)),
-                    Err(_) => {}
-                }
+    let t = reach(device).await?;
+    // Just woken, its port can open a moment before it answers MDC
+    let mut last = None;
+    for attempt in 0..3 {
+        if attempt > 0 {
+            tokio::time::sleep(WAKE_POLL).await;
+        }
+        match Device::new(&t.host, &t.pin)
+            .connect(DEFAULT_CONNECT_TIMEOUT)
+            .await
+        {
+            Ok(s) => return Ok((s, t.host)),
+            // Refusing the PIN: retrying would only count more wrong PINs towards
+            // the lockout
+            Err(mdc::MdcError::AuthFailed(why)) => return Err(login_failed(why)),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(anyhow::Error::new(last.expect("tried at least once"))
+        .context(format!("{} is on the network but MDC didn't answer", t.host)))
+}
+
+/// Whether the display's MDC port answers; the reason when it doesn't
+async fn answers(host: &str) -> std::result::Result<(), String> {
+    match tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::net::TcpStream::connect((host, mdc::DEFAULT_PORT)),
+    )
+    .await
+    {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => Err("no answer within 3 seconds".into()),
+    }
+}
+
+/// Make sure the display answers before talking to it. When it doesn't at its
+/// address: wake it with Wake-on-LAN (it drops off the network while asleep), then
+/// look for it on the network by its MAC (the router may have given it a new
+/// address, which is saved). Returns it with the address it answers at.
+///
+/// A saved display without a MAC gets it from the ARP cache when it can, and once
+/// reached, its MAC is saved for next time.
+pub(crate) async fn reach(device: &Target) -> Result<Target> {
+    let mut t = device.clone();
+    let first = match answers(&t.host).await {
+        Ok(()) => {
+            learn_mac(&mut t).await;
+            return Ok(t);
+        }
+        Err(e) => e,
+    };
+    if t.mac.is_none() {
+        learn_mac(&mut t).await;
+    }
+    let Some(mac) = t.mac.clone() else {
+        return Err(no_mac(&t, &first).await);
+    };
+    emdx_controller::say!("💤 No answer at {} ({first}); waking it with Wake-on-LAN...", t.host);
+    wol::wake(&mac).await?;
+    let deadline = tokio::time::Instant::now() + WAKE_PATIENCE;
+    let mut tries = 0;
+    loop {
+        tokio::time::sleep(WAKE_POLL).await;
+        tries += 1;
+        let last = match answers(&t.host).await {
+            Ok(()) => {
+                emdx_controller::say!("✅ {} answers", label(&t));
+                return Ok(t);
             }
-            emdx_controller::say!("💤 No answer ({first}); waking it with Wake-on-LAN...");
-            wol::wake(mac).await?;
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
-            let mut tries = 0;
-            loop {
-                tokio::time::sleep(Duration::from_secs(3)).await;
-                tries += 1;
-                // Once awake it may answer at a new address: look every third try
-                if tries % 3 == 0 {
-                    if let Some(moved) = find_moved(device).await {
-                        host = moved;
-                        dev = Device::new(&host, &device.pin);
-                    }
-                }
-                match dev.connect(DEFAULT_CONNECT_TIMEOUT).await {
-                    Ok(s) => {
-                        emdx_controller::say!("✅ Connected to {}", label(device));
-                        return Ok((s, host));
-                    }
-                    // Awake but refusing the PIN: retrying would only count more
-                    // wrong PINs towards the lockout
-                    Err(mdc::MdcError::AuthFailed(why)) => return Err(login_failed(why)),
-                    Err(e) if tokio::time::Instant::now() >= deadline => {
-                        return Err(anyhow::Error::new(e)
-                            .context("the display didn't wake up within 45 seconds"));
-                    }
-                    Err(e) => emdx_controller::say!("   still no answer ({e}), retrying..."),
+            Err(e) => e,
+        };
+        // Awake at a new address? Looked for right after the first tries, then
+        // every third one
+        if tries % 3 == 2 {
+            if let Some(moved) = find_moved(&t).await {
+                t.host = moved;
+                if answers(&t.host).await.is_ok() {
+                    return Ok(t);
                 }
             }
         }
+        if tokio::time::Instant::now() >= deadline {
+            bail!(
+                "{} didn't answer within {} seconds of Wake-on-LAN ({last}). It may be in \
+                 deep sleep (only its power button wakes it), off, or on another network.",
+                label(&t),
+                WAKE_PATIENCE.as_secs()
+            );
+        }
+        emdx_controller::say!("   still no answer ({last}), retrying...");
+    }
+}
+
+/// No MAC: emdx can neither wake the display nor recognize it at another address.
+/// Show what answers on the network, so the user can tell which one it is.
+async fn no_mac(t: &Target, first: &str) -> anyhow::Error {
+    let what = format!(
+        "{} didn't answer ({first}), and no MAC address is saved for it, so emdx can't \
+         wake it (Wake-on-LAN) or recognize it at another address",
+        label(t)
+    );
+    emdx_controller::say!("🔍 {what}. Looking for displays on the network...");
+    let found = emdx_controller::discovery::discover(Duration::from_secs(3), |_| {})
+        .await
+        .unwrap_or_default();
+    let name = t.name.as_deref().unwrap_or("<name>");
+    if found.is_empty() {
+        return anyhow::anyhow!(
+            "{what}.\n   No display answered on the network: it is probably asleep. Wake it \
+             with its power button, then save it again so its MAC is kept: \
+             `emdx add {name} --host <its address> --display-pin …`"
+        );
+    }
+    for d in &found {
+        emdx_controller::say!(
+            "   {} at {}{}",
+            d.name,
+            d.host,
+            d.mac.as_deref().map(|m| format!(" (MAC {m})")).unwrap_or_default()
+        );
+    }
+    anyhow::anyhow!(
+        "{what}.\n   If one of the displays above is it, save it again so its address and \
+         MAC are kept: `emdx add {name} --host <its address> --display-pin …`"
+    )
+}
+
+/// A saved display without a MAC: take it from the ARP cache (the display answered,
+/// or did recently) and save it, so it can be woken and followed from now on.
+async fn learn_mac(t: &mut Target) {
+    if t.mac.is_some() {
+        return;
+    }
+    let (Some(name), Some(mac)) = (
+        t.name.clone(),
+        emdx_controller::discovery::lookup_mac(&t.host).await,
+    ) else {
+        return;
+    };
+    t.mac = Some(mac.clone());
+    let saved = crate::config::default_path().and_then(|path| {
+        crate::config::update(&path, |cfg| {
+            if let Some(e) = cfg.displays.get_mut(&name) {
+                if e.mac.is_none() && e.host == t.host {
+                    e.mac = Some(mac.clone());
+                }
+            }
+            anyhow::Ok(())
+        })
+    });
+    match saved {
+        Ok(()) => emdx_controller::say!("🔎 Saved the MAC address of \"{name}\": {mac}"),
+        Err(e) => emdx_controller::say_err!("⚠️  Couldn't save the MAC address: {e:#}"),
     }
 }
 

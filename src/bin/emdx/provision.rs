@@ -215,7 +215,12 @@ fn setup_choices(
     let mut refresh = args.daily_refresh.as_deref().map(parse_hh_mm).transpose()?;
     let mut new_pin = args.display_pin.as_deref().map(parse_new_pin).transpose()?;
     let defaults = provision::SetupSettings::default();
-    if interactive {
+    let all_given = orientation.is_some()
+        && sleep_time.is_some()
+        && standby.is_some()
+        && refresh.is_some()
+        && new_pin.is_some();
+    if interactive && !all_given {
         con.say("Display settings (press Enter for the default, in brackets):");
         if orientation.is_none() {
             orientation = ask_optional(
@@ -386,6 +391,9 @@ pub(crate) async fn run(args: ProvisionArgs) -> Result<()> {
     }
 
     // ── Network ─────────────────────────────────────────────────────────────
+    // Given on the command line: the address is automatic unless --ip says
+    // otherwise, so a scripted setup asks nothing
+    let network_given = args.wired || args.poe_plus || args.wifi.is_some();
     let network = if args.wired || args.poe_plus {
         NetworkPlan::Wired { poe: args.poe_plus }
     } else if let Some(ssid) = &args.wifi {
@@ -427,7 +435,7 @@ pub(crate) async fn run(args: ProvisionArgs) -> Result<()> {
     // ── IP settings ─────────────────────────────────────────────────────────
     let fixed_ip = match (&args.ip, &args.gateway) {
         (Some(ip), Some(gw)) => Some(StaticIp::parse(ip, None, gw, args.dns.as_deref())?),
-        _ if interactive => ask_address(&mut con)?,
+        _ if interactive && !network_given => ask_address(&mut con)?,
         _ => None,
     };
 

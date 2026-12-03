@@ -557,6 +557,14 @@ impl StaticIp {
                 self.prefix
             ));
         }
+        if gw & !mask == 0 || gw & !mask == !mask {
+            return bad(format!(
+                "the gateway {} is the network or broadcast address of {}/{}, not a router",
+                self.gateway,
+                Ipv4Addr::from(gw & mask),
+                self.prefix
+            ));
+        }
         if ip == gw {
             return bad("the display's address and the gateway are the same".into());
         }
@@ -813,6 +821,8 @@ mod tests {
         assert!(err("192.168.1.50/31", None, "192.168.1.51").contains("/1 to /30"));
         assert!(err("192.168.1.0/24", None, "192.168.1.1").contains("network or broadcast"));
         assert!(err("192.168.1.255/24", None, "192.168.1.1").contains("network or broadcast"));
+        assert!(err("192.168.1.233/24", None, "192.168.1.255").contains("not a router"));
+        assert!(err("192.168.1.233/24", None, "192.168.1.0").contains("not a router"));
         assert!(
             err("192.168.1.50/24", None, "192.168.2.1").contains("not on the display's network")
         );
