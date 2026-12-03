@@ -703,22 +703,40 @@ async fn run(cli: Cli) -> Result<()> {
                 } => {
                     let device = device.target(display, &saved)?;
                     let mut s = settings::connect(&device).await?;
+                    // Set: say what the display acknowledged. Reading it back right
+                    // away can still give the old value while the screen turns.
                     if let Some(o) = orientation {
-                        s.set_portrait(o.is_portrait()).await?;
+                        let sent = s.set_portrait(o.is_portrait()).await;
+                        s.close().await;
+                        sent?;
+                        println!(
+                            "✅ Orientation set to {} (the screen turns in a few seconds)",
+                            if o.is_portrait() { "portrait" } else { "landscape" }
+                        );
+                        return Ok(());
                     }
-                    let portrait = s.portrait().await?;
+                    let portrait = s.portrait().await;
                     s.close().await;
                     println!(
                         "Orientation: {}",
-                        if portrait { "portrait" } else { "landscape" }
+                        if portrait? { "portrait" } else { "landscape" }
                     );
                     Ok(())
                 }
                 Command::BackgroundColor { device, colour } => {
                     let device = device.target(display, &saved)?;
                     let mut s = settings::connect(&device).await?;
+                    // Set: say what the display acknowledged. Reading it back right
+                    // away still gives the old colour while the screen redraws.
                     if let Some(c) = colour {
-                        s.set_background_color(c.value()).await?;
+                        let sent = s.set_background_color(c.value()).await;
+                        s.close().await;
+                        sent?;
+                        println!(
+                            "✅ Background colour set to {} (the screen redraws in a few seconds)",
+                            mdc::bg_color::name(c.value()).unwrap_or("?")
+                        );
+                        return Ok(());
                     }
                     let colour = s.background_color().await;
                     s.close().await;
