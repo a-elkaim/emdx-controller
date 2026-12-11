@@ -42,7 +42,7 @@ This part is for programmers who want to dive into the code.
 | `src/content.rs` | the manifest, in the Android app's exact JSON shape |
 | `src/slideshow.rs` | slideshows (the app's playlists) |
 | `src/schedule.rs` | schedules: one manifest block per start time |
-| `src/ble/` | Bluetooth setup protocol (`proto.rs`, `session.rs`) and the BlueZ transport (`bluez.rs`) |
+| `src/ble/` | Bluetooth setup protocol (`proto.rs`, `session.rs`), the BlueZ transport on Linux (`bluez.rs`) and the CoreBluetooth one on macOS (`corebt.rs`, same API, exported as `ble::bluez`) |
 | `src/provision.rs` | the setup flow (Bluetooth phase, then MDC phase) |
 | `src/log.rs` | progress lines (`say!`), the `-v` / `--quiet` filters, logcat formatting and `--log-file` |
 | `src/placeholder.rs` | the identification image and factory-reset notice (text rendering with an embedded font) |
