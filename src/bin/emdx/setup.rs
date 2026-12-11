@@ -55,8 +55,9 @@ pub(crate) trait Probe {
     async fn scan(&mut self) -> Result<Vec<Discovered>>;
     /// Connect with the PIN; returns the display's own name.
     async fn check(&mut self, host: &str, pin: &str) -> Result<String>;
-    /// The host's MAC, learned from the ARP cache (local network only).
-    async fn mac_of(&mut self, host: &str) -> Option<String>;
+    /// The host's MAC: from the ARP cache (local network only), else asked of
+    /// the display itself with its PIN.
+    async fn mac_of(&mut self, host: &str, pin: &str) -> Option<String>;
 }
 
 pub(crate) struct Network;
@@ -72,7 +73,7 @@ impl Probe for Network {
             .await?)
     }
 
-    async fn mac_of(&mut self, host: &str) -> Option<String> {
+    async fn mac_of(&mut self, host: &str, pin: &str) -> Option<String> {
         if let Some(mac) = discovery::lookup_mac(host).await {
             return Some(mac);
         }
@@ -84,7 +85,20 @@ impl Probe for Network {
             Duration::from_secs(2),
         )
         .await;
-        discovery::lookup_mac(host).await
+        if let Some(mac) = discovery::lookup_mac(host).await {
+            return Some(mac);
+        }
+        // macOS hides the ARP table from processes like this one (an `arp` it
+        // starts sees no entries), so ask the display for its own MAC
+        Device::new(host, pin)
+            .with_session(DEFAULT_CONNECT_TIMEOUT, async |s| {
+                match s.wifi_mac().await {
+                    Ok(mac) => Ok(mac),
+                    Err(_) => s.wired_mac().await,
+                }
+            })
+            .await
+            .ok()
     }
 }
 
@@ -95,6 +109,7 @@ async fn resolve_mac(
     probe: &mut impl Probe,
     interactive: bool,
     host: &str,
+    pin: &str,
     explicit: Option<&str>,
     current: Option<&str>,
 ) -> Result<Option<String>> {
@@ -102,7 +117,7 @@ async fn resolve_mac(
         wol::parse_mac(mac)?;
         return Ok(Some(mac.to_string()));
     }
-    if let Some(mac) = probe.mac_of(host).await {
+    if let Some(mac) = probe.mac_of(host, pin).await {
         con.say(&format!("🔎 MAC address detected: {mac}"));
         return Ok(Some(mac));
     }
@@ -480,7 +495,7 @@ async fn add_discovered(
     };
     let mac = match &d.mac {
         Some(mac) => Some(mac.clone()),
-        None => resolve_mac(con, probe, opts.interactive, &d.host, None, None).await?,
+        None => resolve_mac(con, probe, opts.interactive, &d.host, &pin, None, None).await?,
     };
     let entry = DisplayEntry {
         host: d.host.clone(),
@@ -555,6 +570,7 @@ async fn manual(
         probe,
         interactive,
         &host,
+        &pin,
         opts.mac.as_deref(),
         cur.mac.as_deref(),
     )
@@ -625,7 +641,7 @@ mod tests {
                 bail!("Authentication Failed: Incorrect PIN")
             }
         }
-        async fn mac_of(&mut self, host: &str) -> Option<String> {
+        async fn mac_of(&mut self, host: &str, _pin: &str) -> Option<String> {
             self.arp
                 .iter()
                 .find(|(h, _)| *h == host)
