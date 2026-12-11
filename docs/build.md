@@ -13,6 +13,15 @@
   sudo systemctl restart bluetooth
   ```
 
+## macOS
+
+- **Rust 1.89** or newer (`rustup`, or Homebrew's `rustup`); nothing else to install. The Bluetooth setup uses CoreBluetooth through [btleplug](https://github.com/deviceplug/btleplug).
+- The first Bluetooth scan makes macOS ask whether your terminal app may use Bluetooth: allow it (System Settings → Privacy & Security → Bluetooth).
+- During `emdx setup`, macOS shows its own pairing dialog when the display asks for pairing: answer it with the code on the display, within 90 s.
+- `-vv` logs the display's Bluetooth services and characteristics, useful when setup stops before authorization.
+
+The build and the tests are the same as on Linux (below).
+
 ## Build
 
 ```bash

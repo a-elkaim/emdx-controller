@@ -19,15 +19,29 @@ Everything is in one small binary, `emdx`, with two ways to use it:
 - a **command line** (`emdx --help`);
 - a **web interface** with the same features (`emdx serve`).
 
-Both share the same list of saved displays, so a display added in one shows up in the other. Tested with an EM32DX on Linux.
+Both share the same list of saved displays, so a display added in one shows up in the other. Tested with an EM32DX on Linux, and on macOS (where the Bluetooth setup is still experimental).
 
 ## 2. Compatibility
 
-**Linux only, for now.** `emdx` is built and tested on Linux, with an EM32DX.
+**Linux and macOS.** Windows is not supported at the moment.
 
-It relies on Linux in a few places: the Bluetooth setup uses BlueZ, the Wi-Fi list in the web setup uses the Linux wireless interface (nl80211), and finding a display's MAC address reads the system's ARP table.
+- **Linux:** the Bluetooth setup uses BlueZ, the Wi-Fi list in the web setup uses the Linux wireless interface (nl80211), and a display's MAC address comes from the system's ARP table.
+- **macOS:** builds from source (see [How to compile](docs/build.md#macos)). Everything over the network (adding a display, images, settings, Wake-on-LAN) has been tested on an EM32DX. The Bluetooth setup uses CoreBluetooth: scanning, connecting and pairing have been tested, but a complete first-time setup over Bluetooth hasn't been yet (the test display was set up with the app after a firmware update), so treat it as experimental. Some differences come from macOS itself:
+  - Bluetooth addresses are hidden from apps, so a display is named by the UUID macOS gives it (`emdx setup --list` shows it).
+  - Pairing is done by macOS: when the display asks for it, macOS shows a pairing dialog; answer it with the code on the display. Apps can't remove a pairing, so after a factory reset forget the display in System Settings → Bluetooth.
+  - The ARP table is hidden from command-line tools started by `emdx`, so `add` asks the display for its own MAC address instead (with its PIN). `discover`, which has no PIN, shows the MAC as unknown.
 
-macOS and Windows are not supported at the moment.
+### Display firmware
+
+**Update the display's firmware first** if its Bluetooth setup fails. On older firmware, an EM32DX paired over Bluetooth but kept its setup service locked, with Samsung's app on Android and iOS as with `emdx` on macOS. Updating it to **S-RSEDWWC 1130.7** fixed it.
+
+- **Which version it runs:** `emdx status` shows it (`Software: S-RSEDWWC-1130.7`) once the display is on the network; before that, the Samsung E-Paper app or the display's own information screen.
+- **Where to get it:** the **Upgrade File (USB type)**, e.g. `S-RSEDWWC_1130.7_USB_Common.zip` (about 860 MB), under *Manuals & Downloads* on Samsung's support page for your model (search your model code from the label on the back, e.g. [LH32EMDIBGBXEN](https://www.samsung.com/uk/support/model/LH32EMDIBGBXEN/)). Regions don't all list the latest version: the UK page had 1130.7 when others still listed 1040–1100. Samsung's [ePaper configurator](https://epaper-setup.samsungedo.com/) also links the latest package and describes the steps below.
+- **How to install it:**
+  1. Format a USB-C stick of **16 GB or less** as **FAT32** (on macOS: Disk Utility → Erase → MS-DOS (FAT), Master Boot Record).
+  2. Unzip the package to the **root** of the stick, keeping its folders: the stick must hold `S-RSEDWWC/image/upgrade.msd` (and `info.txt`), not nested in another folder.
+  3. With the display **on and plugged into power**, insert the stick into its **USB-data port** (the one with the USB icon, not the power port). The update starts by itself when the stick holds a newer version.
+  4. Wait a few minutes for it to finish and restart. Don't unplug the power or the stick meanwhile.
 
 ## 3. Installation
 
@@ -55,7 +69,7 @@ emdx show-image --image photo.jpg   # show an image on it
 emdx serve                          # or use the web interface: http://localhost:3001
 ```
 
-Bluetooth setup needs BlueZ's experimental API turned on: see [Requirements](docs/build.md#requirements).
+On Linux, Bluetooth setup needs BlueZ's experimental API turned on: see [Requirements](docs/build.md#requirements). On macOS, allow your terminal app to use Bluetooth when asked (System Settings → Privacy & Security → Bluetooth).
 
 ![The emdx web interface](docs/screenshots/web-overview.png)
 
