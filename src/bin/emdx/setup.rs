@@ -88,8 +88,9 @@ impl Probe for Network {
         if let Some(mac) = discovery::lookup_mac(host).await {
             return Some(mac);
         }
-        // macOS hides the ARP table from processes like this one (an `arp` it
-        // starts sees no entries), so ask the display for its own MAC
+        // macOS shows the ARP table only to programs signed with a Developer
+        // ID (an `arp` that an unsigned emdx starts sees no entries), so ask
+        // the display for its own MAC
         Device::new(host, pin)
             .with_session(DEFAULT_CONNECT_TIMEOUT, async |s| {
                 match s.wifi_mac().await {

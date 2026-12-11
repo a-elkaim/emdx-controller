@@ -29,7 +29,7 @@ Both share the same list of saved displays, so a display added in one shows up i
 - **macOS:** builds from source (see [How to compile](docs/build.md#macos)). Everything over the network (adding a display, images, settings, Wake-on-LAN) has been tested on an EM32DX. The Bluetooth setup uses CoreBluetooth: scanning, connecting and pairing have been tested, but a complete first-time setup over Bluetooth hasn't been yet (the test display was set up with the app after a firmware update), so treat it as experimental. Some differences come from macOS itself:
   - Bluetooth addresses are hidden from apps, so a display is named by the UUID macOS gives it (`emdx setup --list` shows it).
   - Pairing is done by macOS: when the display asks for it, macOS shows a pairing dialog; answer it with the code on the display. Apps can't remove a pairing, so after a factory reset forget the display in System Settings → Bluetooth.
-  - The ARP table is hidden from command-line tools started by `emdx`, so `add` asks the display for its own MAC address instead (with its PIN). `discover`, which has no PIN, shows the MAC as unknown.
+  - macOS shows the ARP table only to programs signed with a Developer ID, which an `emdx` built from source isn't (even the `arp` it starts sees no entries). So `add` asks the display for its own MAC address instead (with its PIN). `discover`, which has no PIN, shows the MAC as unknown.
 
 ### Display firmware
 
