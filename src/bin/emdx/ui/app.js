@@ -1707,7 +1707,9 @@ async function scan() {
         provisionAddress = f.address;
         $$("li", list).forEach((x) => x.classList.toggle("selected", x === li));
         const name = $("#form-provision").elements.name;
-        if (!name.value) name.value = slug(f.name);
+        // Set up before by emdx: keep the name it is saved under
+        if (f.savedAs) name.value = f.savedAs;
+        else if (!name.value) name.value = slug(f.name);
         syncProvisionButton();
       };
     });

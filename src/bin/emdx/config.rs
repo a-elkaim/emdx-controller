@@ -30,6 +30,10 @@ pub struct DisplayEntry {
     pub pin: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mac: Option<String>,
+    /// Bluetooth address, saved by `emdx setup`: a later setup of the same display
+    /// recognizes it (before it is on the network) and keeps its name
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bluetooth: Option<String>,
 }
 
 /// A saved display found at a new address (see [`CliConfig::relocate_by_mac`])
@@ -102,14 +106,80 @@ impl CliConfig {
             .with_context(|| format!("unknown display {name:?} ({})", self.names_hint()))
     }
 
-    /// Add or replace a display. The first display becomes the default.
-    pub fn upsert(&mut self, name: &str, entry: DisplayEntry, make_default: bool) -> Result<()> {
+    /// Add or replace a display. The first display becomes the default. A Bluetooth
+    /// address saved for it is kept when the new entry has none, unless the MAC changed
+    /// (another panel under that name: the address belongs to the old one).
+    pub fn upsert(&mut self, name: &str, mut entry: DisplayEntry, make_default: bool) -> Result<()> {
         validate_name(name)?;
+        if entry.bluetooth.is_none() {
+            let norm = |m: &Option<String>| {
+                m.as_deref()
+                    .filter(|m| !m.is_empty())
+                    .map(emdx_controller::discovery::normalize_mac)
+            };
+            entry.bluetooth = self
+                .displays
+                .get(name)
+                .filter(|old| {
+                    let (old_mac, new_mac) = (norm(&old.mac), norm(&entry.mac));
+                    old_mac.is_none() || new_mac.is_none() || old_mac == new_mac
+                })
+                .and_then(|old| old.bluetooth.clone());
+        }
         self.displays.insert(name.to_string(), entry);
         if make_default || self.default_name().is_none() || self.displays.len() == 1 {
             self.default = Some(name.to_string());
         }
         Ok(())
+    }
+
+    /// The name a display is saved under, recognized by its Bluetooth address
+    pub fn name_by_bluetooth(&self, address: &str) -> Option<&str> {
+        self.displays
+            .iter()
+            .find(|(_, e)| {
+                e.bluetooth
+                    .as_deref()
+                    .is_some_and(|b| b.eq_ignore_ascii_case(address))
+            })
+            .map(|(n, _)| n.as_str())
+    }
+
+    /// The other names this same display is saved under: same MAC or same Bluetooth
+    /// address as `entry`
+    pub fn same_display(&self, entry: &DisplayEntry, except: &str) -> Vec<String> {
+        let norm = emdx_controller::discovery::normalize_mac;
+        let mac = entry.mac.as_deref().filter(|m| !m.is_empty()).map(norm);
+        self.displays
+            .iter()
+            .filter(|(n, _)| n.as_str() != except)
+            .filter(|(_, e)| {
+                let same_mac = mac.is_some()
+                    && e.mac.as_deref().filter(|m| !m.is_empty()).map(norm) == mac;
+                let same_bt = matches!(
+                    (&entry.bluetooth, &e.bluetooth),
+                    (Some(a), Some(b)) if a.eq_ignore_ascii_case(b)
+                );
+                same_mac || same_bt
+            })
+            .map(|(n, _)| n.clone())
+            .collect()
+    }
+
+    /// Save a display that was just set up under `name`, replacing any other entry
+    /// for the same display (same MAC or Bluetooth address) so it isn't saved twice.
+    /// The default moves to it when it was one of those, or when it is the first.
+    /// Returns the names it replaced.
+    pub fn save_set_up(&mut self, name: &str, entry: DisplayEntry) -> Result<Vec<String>> {
+        validate_name(name)?;
+        let replaced = self.same_display(&entry, name);
+        let was_default = replaced.iter().any(|n| self.default.as_deref() == Some(n));
+        for old in &replaced {
+            self.displays.remove(old);
+        }
+        let first = self.displays.is_empty();
+        self.upsert(name, entry, first || was_default)?;
+        Ok(replaced)
     }
 
     pub fn set_default(&mut self, name: &str) -> Result<()> {
@@ -485,6 +555,7 @@ mod pin_tests {
                                 host: format!("192.0.2.{i}"),
                                 pin: "123456".into(),
                                 mac: None,
+                                bluetooth: None,
                             },
                             false,
                         )
@@ -525,11 +596,46 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// Set up again (here, an earlier entry without its Bluetooth address): replaced,
+    /// not saved twice, and still the default
+    #[test]
+    fn a_display_set_up_again_replaces_its_old_entry() {
+        let mut cfg = CliConfig::default();
+        cfg.upsert("lobby", entry("192.168.0.72", Some("84:E5:D8:E3:A6:01")), true)
+            .unwrap();
+        cfg.upsert("hall", entry("192.168.0.80", Some("84:E5:D8:E3:A6:02")), false)
+            .unwrap();
+        let mut again = entry("192.168.0.73", Some("84-e5-d8-e3-a6-01"));
+        again.bluetooth = Some("B0:F2:F6:55:0D:0C".into());
+        assert_eq!(cfg.same_display(&again, "lobby-2"), ["lobby"]);
+        assert_eq!(cfg.save_set_up("lobby-2", again).unwrap(), ["lobby"]);
+        assert_eq!(cfg.names(), ["hall", "lobby-2"]);
+        assert_eq!(cfg.default_name(), Some("lobby-2"));
+        // Next time it is recognized before it is on the network
+        assert_eq!(cfg.name_by_bluetooth("b0:f2:f6:55:0d:0c"), Some("lobby-2"));
+        // And editing it elsewhere (no Bluetooth address given, same MAC however
+        // written) keeps that address
+        cfg.upsert("lobby-2", entry("192.168.0.74", Some("84-e5-d8-e3-a6-1")), false)
+            .unwrap();
+        assert_eq!(cfg.name_by_bluetooth("B0:F2:F6:55:0D:0C"), Some("lobby-2"));
+        // Another panel saved under that name (another MAC): the address isn't its own
+        let mut swapped = cfg.clone();
+        swapped
+            .upsert("lobby-2", entry("192.168.0.74", Some("84:E5:D8:E3:A6:99")), false)
+            .unwrap();
+        assert_eq!(swapped.name_by_bluetooth("B0:F2:F6:55:0D:0C"), None);
+        // Saved under its own name: nothing else replaced
+        let same = cfg.displays["lobby-2"].clone();
+        assert!(cfg.save_set_up("lobby-2", same).unwrap().is_empty());
+        assert_eq!(cfg.names(), ["hall", "lobby-2"]);
+    }
+
     fn entry(host: &str, mac: Option<&str>) -> DisplayEntry {
         DisplayEntry {
             host: host.into(),
             pin: "123456".into(),
             mac: mac.map(Into::into),
+            bluetooth: None,
         }
     }
 

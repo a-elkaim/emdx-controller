@@ -47,7 +47,7 @@ emdx setup lobby --pairing-pin 123456 --wired --ip 192.168.1.50/24 --gateway 192
 What happens:
 1. **Bluetooth:** `emdx` connects and pairs over Bluetooth LE (no code to confirm; started by the display on older firmware or by `emdx` on newer firmware). `emdx` authorizes with the pairing PIN, sends the network settings and waits for the display's address.
 2. **Network:** it sets the clock, handles the terms, applies the display settings and the display PIN, selects the *mobile* content player (needed to show images sent by `emdx`) and marks the setup as complete.
-3. **Saved:** the display is saved under the name you gave, so `emdx -d lobby status` works right away.
+3. **Saved:** the display is saved under the name you gave, so `emdx -d lobby status` works right away. Setting up a display that is already saved (to change its network, say) doesn't save it twice: its earlier entry (same MAC or Bluetooth address) is replaced, and it keeps its name unless you give another. emdx saves each display's Bluetooth address, so the next setup recognizes it from the scan and suggests that name.
 4. **Identification:** the display shows its name, IP, network (the Wi-Fi network, or wired), MAC, serial and software version.
 
 ## Add a display that is already set up (needs its display PIN)

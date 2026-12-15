@@ -16,7 +16,7 @@ By default, `emdx serve` only listens on `127.0.0.1` (this computer). The web in
 ## Set up a fresh display (new, or factory reset)
 
 **Set up a new display** (top right) opens the setup in five steps:
-1. **The display:** scan Bluetooth and pick it (it must show its setup screen), enter the pairing PIN (under the QR code), and a display name, used both in emdx and on the display.
+1. **The display:** (one setup at a time) scan Bluetooth and pick it (it must show its setup screen), enter the pairing PIN (under the QR code), and a display name, used both in emdx and on the display. A display emdx set up before is recognized from the scan and keeps its saved name; once set up, its earlier entry (same MAC or Bluetooth address) is replaced, so it is never saved twice.
 2. **Network:** **Wi-Fi** (pick from nearby 2.4 GHz networks scanned from this computer, with **Rescan** and **Other network…**, or enter the name directly when scanning isn't permitted, plus the password; 2.4 GHz only), **Wired network data** (an Ethernet dongle on the data USB port) or **Wired network power and data, PoE+** (a PoE+ dongle on the power USB port: power and data over one cable). **IP settings**: automatic (DHCP), or manual with a fixed IP address, subnet mask (`255.255.255.0` or `24`), gateway and DNS server (default: the gateway). On a display without PoE+, a PoE+ setup stops before changing anything.
 3. **Display settings:** orientation (landscape or portrait), sleep time, network standby and screen protection time, filled in with the ePaper app's defaults: portrait, 20 minutes, network standby off, 01:00.
 4. **Finish:** the display PIN to use from now on (required, entered twice).

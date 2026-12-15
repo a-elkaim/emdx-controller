@@ -546,6 +546,7 @@ async fn add_discovered(
         host: d.host.clone(),
         pin,
         mac,
+        bluetooth: None,
     };
     store(con, saved, save, &name, entry, make_default)?;
     Ok(Some(name))
@@ -639,7 +640,7 @@ async fn manual(
         saved,
         save,
         &name,
-        DisplayEntry { host, pin, mac },
+        DisplayEntry { host, pin, mac, bluetooth: None },
         opts.make_default,
     )?;
     Ok(Some(name))
@@ -811,6 +812,7 @@ mod tests {
                     host: "10.0.0.1".into(),
                     pin: "1".into(),
                     mac: None,
+                    bluetooth: None,
                 },
                 false,
             )
@@ -887,6 +889,7 @@ mod tests {
                     host: "10.0.0.9".into(),
                     pin: "1".into(),
                     mac: None,
+                    bluetooth: None,
                 },
                 false,
             )
@@ -1000,6 +1003,7 @@ mod tests {
                     host: "10.0.0.1".into(),
                     pin: "123456".into(),
                     mac: Some("aa:aa:aa:aa:aa:aa".into()),
+                    bluetooth: None,
                 },
                 false,
             )
@@ -1178,6 +1182,7 @@ mod tests {
                     host: "192.168.1.34".into(),
                     pin: "123456".into(),
                     mac: Some("B0:F2:F6:55:0D:0B".into()),
+                    bluetooth: None,
                 },
                 false,
             )

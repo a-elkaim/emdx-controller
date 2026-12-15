@@ -1341,6 +1341,7 @@ mod tests {
             host: host.into(),
             pin: "111111".into(),
             mac: Some(mac.into()),
+            bluetooth: None,
         };
         let device = Target {
             name: Some("lobby".into()),

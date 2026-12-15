@@ -731,6 +731,7 @@ async fn add_display(State(app): State<App>, Json(b): Json<NewDisplay>) -> ApiRe
                 host,
                 pin: b.pin,
                 mac,
+                bluetooth: None,
             },
             b.make_default,
         )
@@ -1620,8 +1621,9 @@ mod ble {
     };
     use tokio_stream::{wrappers::UnboundedReceiverStream, StreamExt};
 
-    pub(super) async fn scan() -> ApiResult {
+    pub(super) async fn scan(State(app): State<App>) -> ApiResult {
         let found = bluez::scan(Duration::from_secs(8)).await?;
+        let saved = app.load()?;
         let list: Vec<Value> = found
             .into_iter()
             .map(|f| {
@@ -1629,6 +1631,8 @@ mod ble {
                     "address": f.address, "name": f.name, "rssi": f.rssi,
                     "setupMode": f.in_setup_mode(),
                     "setUpBefore": f.advert.is_some_and(|a| a.configured),
+                    // Set up before by emdx: the name it is saved under
+                    "savedAs": saved.name_by_bluetooth(&f.address.to_string()),
                 })
             })
             .collect();
@@ -1639,6 +1643,10 @@ mod ble {
     #[serde(rename_all = "camelCase")]
     pub(super) struct ProvisionRequest {
         name: String,
+        /// The saved display this setup is for (set up again from its page): it may
+        /// keep its name, and its entry is replaced
+        #[serde(default)]
+        replaces: Option<String>,
         #[serde(default)]
         address: Option<String>,
         #[serde(default)]
@@ -1734,14 +1742,6 @@ mod ble {
             let _ = tx.send(json!({ "msg": m }));
         };
         config::validate_name(&req.name)?;
-        if app
-            .load()
-            .map_err(|e| anyhow::anyhow!(e.1))?
-            .displays
-            .contains_key(&req.name)
-        {
-            anyhow::bail!("a display named {:?} already exists", req.name);
-        }
         let pin = req
             .pairing_pin
             .clone()
@@ -1809,6 +1809,18 @@ mod ble {
                 }
             }
         };
+        // A name in use is only taken by the display saved under it (set up again,
+        // recognized by its Bluetooth address), never by another one
+        let saved = app.load().map_err(|e| anyhow::anyhow!(e.1))?;
+        if saved.displays.contains_key(&req.name)
+            && saved.name_by_bluetooth(&address.to_string()) != Some(req.name.as_str())
+            && req.replaces.as_deref() != Some(req.name.as_str())
+        {
+            anyhow::bail!(
+                "a display named {:?} already exists: pick another name, or remove it first",
+                req.name
+            );
+        }
 
         let non_empty = |v: &Option<String>| v.clone().filter(|s| !s.trim().is_empty());
         let portrait = match non_empty(&req.orientation).as_deref() {
@@ -1886,20 +1898,32 @@ mod ble {
             Some(m) => Some(m),
             None => discovery::lookup_mac(&host).await,
         };
-        app.update(|cfg| {
-            let first = cfg.displays.is_empty();
-            cfg.upsert(
-                &req.name,
-                DisplayEntry {
-                    host: host.clone(),
-                    pin: done.pin.clone(),
-                    mac: mac.clone(),
-                },
-                first,
-            )
-            .map_err(ApiError::internal)
-        })
-        .map_err(|e| anyhow::anyhow!(e.1))?;
+        // The same display saved before (same MAC or Bluetooth address) is replaced,
+        // not saved twice
+        let replaced = app
+            .update(|cfg| {
+                cfg.save_set_up(
+                    &req.name,
+                    DisplayEntry {
+                        host: host.clone(),
+                        pin: done.pin.clone(),
+                        mac: mac.clone(),
+                        bluetooth: Some(address.to_string()),
+                    },
+                )
+                .map_err(ApiError::internal)
+            })
+            .map_err(|e| anyhow::anyhow!(e.1))?;
+        for old in &replaced {
+            say(&format!("   Replaces the earlier entry \"{old}\" (the same display)"));
+            // Like a rename: what was learned about it and its saved slideshow follow
+            // (when the new name has none), and requests still running under the old
+            // name stop
+            app.rename_state(old, &req.name);
+            let _ = saved_slideshow::rename(&app.slideshows(), old, &req.name);
+            let _ = saved_slideshow::remove(&app.slideshows(), old);
+            let _ = app.removed.send(old.clone());
+        }
         say(&format!("💾 Saved as \"{}\"", req.name));
 
         let target = Target {

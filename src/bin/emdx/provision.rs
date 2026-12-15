@@ -443,20 +443,38 @@ pub(crate) async fn run(args: ProvisionArgs) -> Result<()> {
     // ── Name to save under ──────────────────────────────────────────────────
     let path = config::default_path()?;
     let saved = config::load(&path)?;
+    // The name was ours, not the user's: an earlier entry of this display keeps its own
+    let mut name_suggested = false;
+    // The name derived from the display's own (`em32dx-743d`), before any `-2`
+    let mut base_name = String::new();
     let save_as = if args.no_save {
         None
     } else {
-        let suggestion = config::unique_name(
-            &config::suggest_name(display_name.as_deref().unwrap_or(config::LEGACY_NAME)),
-            &saved,
-        );
+        // Set up before by emdx: its saved name (it replaces that entry when saved)
+        let known = saved.name_by_bluetooth(&address).map(str::to_string);
+        if let Some(name) = &known {
+            println!("   Already saved as \"{name}\": it keeps that name unless you give another.");
+        }
+        base_name =
+            config::suggest_name(display_name.as_deref().unwrap_or(config::LEGACY_NAME));
+        let suggestion = known
+            .clone()
+            .unwrap_or_else(|| config::unique_name(&base_name, &saved));
         Some(match args.name.clone() {
             Some(n) => {
                 config::validate_name(&n)?;
                 n
             }
-            None if interactive => ask_name(&mut con, &saved, Some(&suggestion), true)?,
-            None => suggestion,
+            None if interactive => {
+                let n = ask_name(&mut con, &saved, Some(&suggestion), true)?;
+                // Its saved name, announced as kept: never swapped for another
+                name_suggested = n == suggestion && known.is_none();
+                n
+            }
+            None => {
+                name_suggested = known.is_none();
+                suggestion
+            }
         })
     };
 
@@ -521,21 +539,39 @@ pub(crate) async fn run(args: ProvisionArgs) -> Result<()> {
         Some(m) => Some(m),
         None => discovery::lookup_mac(&host).await,
     };
-    if let Some(name) = &save_as {
+    let mut save_as = save_as;
+    if let Some(name) = save_as.as_mut() {
+        let entry = DisplayEntry {
+            host: host.clone(),
+            pin: done.pin.clone(),
+            mac: mac.clone(),
+            bluetooth: Some(address.clone()),
+        };
         // Re-read now: the setup took minutes, and `emdx serve` may have saved
-        // something meanwhile
-        config::update(&path, |saved| {
-            let first = saved.displays.is_empty();
-            saved.upsert(
-                name,
-                DisplayEntry {
-                    host: host.clone(),
-                    pin: done.pin.clone(),
-                    mac: mac.clone(),
-                },
-                first,
-            )
+        // something meanwhile. The same display saved before (same MAC or Bluetooth
+        // address) is replaced, not saved twice, and keeps its name unless one was given.
+        let replaced = config::update(&path, |saved| {
+            // Saved more than once already: the plain name it would get, if it is one
+            // of them, otherwise the first
+            let earlier = saved.same_display(&entry, name);
+            if name_suggested {
+                if let Some(old) = earlier
+                    .iter()
+                    .find(|n| **n == base_name)
+                    .or(earlier.first())
+                {
+                    *name = old.clone();
+                }
+            }
+            saved.save_set_up(name, entry)
         })?;
+        for old in &replaced {
+            println!("   Replaces the earlier entry \"{old}\" (the same display)");
+            // Its saved slideshow follows (when the new name has none)
+            let root = crate::saved_slideshow::root(&path);
+            let _ = crate::saved_slideshow::rename(&root, old, name);
+            let _ = crate::saved_slideshow::remove(&root, old);
+        }
         println!("💾 Saved as \"{name}\" — try `emdx -d {name} status`");
     }
     println!("🎉 Setup complete: {host}");
