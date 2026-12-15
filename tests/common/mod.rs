@@ -261,9 +261,9 @@ async fn simulate_download(
     manifests.lock().unwrap().push(manifest);
     // A display that reports (the app's `ContentTransferProgress`) posts to the
     // server it got the manifest from
-    if let Some(status) = report {
-        let origin = url.split("/content?").next().unwrap_or_default();
-        let _ = client
+    let origin = url.split("/content?").next().unwrap_or_default().to_string();
+    let post = |status: &'static str| {
+        client
             .post(format!("{origin}/content-transfer-progress"))
             .json(&serde_json::json!({
                 "device_id": "SN123",
@@ -275,7 +275,9 @@ async fn simulate_download(
                 "progress": 0,
             }))
             .send()
-            .await;
+    };
+    if let Some(status) = report {
+        let _ = post(status).await;
         if status == "Failed" {
             return;
         }
@@ -288,6 +290,11 @@ async fn simulate_download(
                 }
             }
         }
+    }
+    // Like an EM32DX: "Successful" once everything is stored, after a moment
+    if report.is_some() {
+        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+        let _ = post("Successful").await;
     }
 }
 

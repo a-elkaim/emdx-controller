@@ -1246,11 +1246,19 @@ async fn show_image(
 ) -> Result<()> {
     let mut bytes = std::fs::read(image)
         .with_context(|| format!("Image file not found: {}", image.display()))?;
-    let mut ext = image
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("jpg")
-        .to_string();
+    // JPEG and PNG go as they are; any other format is converted to JPEG first, like
+    // slideshows and the web UI (the app re-encodes every image too): an EM32DX drew
+    // WebP slowly and never drew a BMP
+    let mut ext = match ::image::guess_format(&bytes) {
+        Ok(::image::ImageFormat::Jpeg) => "jpg".to_string(),
+        Ok(::image::ImageFormat::Png) => "png".to_string(),
+        _ if fill => String::new(),
+        _ => {
+            bytes = read_jpeg(image).await?;
+            emdx_controller::say!("🔄 Converted to JPEG (the display shows JPEG and PNG)");
+            "jpg".to_string()
+        }
+    };
     if fill {
         bytes = fill_screen(&device, vec![bytes])
             .await

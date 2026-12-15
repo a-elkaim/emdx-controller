@@ -82,7 +82,7 @@ emdx -d lobby identify                              # its name and details, on t
 emdx -d lobby identify -o card.jpg                  # …or save that image to a file (--output)
 ```
 
-JPEG, PNG, WebP, GIF and BMP are supported. The display only shows images from emdx with the *mobile* content player, so emdx switches to it first when another one is selected.
+JPEG and PNG are sent as they are; WebP, GIF and BMP are converted to JPEG first (the display drew WebP slowly and never drew a BMP; the app re-encodes every image too). emdx reports the image sent only once the display says it has it: a display that starts downloading but never confirms ends in an error, not a false success. The display only shows images from emdx with the *mobile* content player, so emdx switches to it first when another one is selected.
 
 An image that isn't the screen's shape is shown whole, centred, with the background colour around it. **`--fill`** (on `show-image`, `slideshow` and `schedule`) zooms in and crops the edges instead, keeping the centre, so the image fills the whole screen. emdx reads the display's orientation first, so a portrait screen gets a portrait crop:
 

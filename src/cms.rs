@@ -252,6 +252,10 @@ pub(crate) async fn deliver(
             "⏳ Waiting for the display to download the {what} ({count} image{})...",
             if count == 1 { "" } else { "s" }
         );
+        let _waiting = crate::log::wait_spinner(Some(wait));
+        // Once it says it is downloading, only its verdict ends the wait (a big image
+        // can take a while after we served it): not a moment of silence
+        let mut downloading = false;
         let outcome = tokio::time::timeout(wait, async {
             let mut reported = false;
             loop {
@@ -259,22 +263,26 @@ pub(crate) async fn deliver(
                     Some(Event::AllFetched) => {
                         // A display that reports its progress gets a moment to send
                         // the last one; otherwise just let the transfer finish
-                        let grace = if reported { 3000 } else { 500 };
-                        let last = tokio::time::timeout(Duration::from_millis(grace), async {
-                            while let Some(event) = events_rx.recv().await {
-                                if let Event::Report(status, message) = event {
+                        let grace = Duration::from_millis(if reported { 3000 } else { 500 });
+                        loop {
+                            let next = match downloading {
+                                true => Some(events_rx.recv().await),
+                                false => tokio::time::timeout(grace, events_rx.recv()).await.ok(),
+                            };
+                            match next {
+                                Some(Some(Event::Report(status, message))) => {
                                     if let Some(failure) = failure(&status, message) {
                                         return Err(failure);
                                     }
                                     if status == "Successful" {
-                                        break;
+                                        return Ok(());
                                     }
+                                    downloading = true;
                                 }
+                                Some(Some(Event::AllFetched)) => {}
+                                Some(None) | None => return Ok(()),
                             }
-                            Ok(())
-                        })
-                        .await;
-                        return last.unwrap_or(Ok(()));
+                        }
                     }
                     Some(Event::Report(status, message)) => {
                         reported = true;
@@ -284,17 +292,23 @@ pub(crate) async fn deliver(
                         if status == "Successful" {
                             return Ok(());
                         }
+                        downloading = true;
                     }
                     None => return Ok(()),
                 }
             }
         })
         .await
-        .with_context(|| {
-            format!(
+        .map_err(|_| match downloading {
+            true => anyhow::anyhow!(
+                "the display started downloading the {what} but didn't report it done within \
+                 {} s: it may be too big, or in a format it can't show (JPEG and PNG work)",
+                wait.as_secs()
+            ),
+            false => anyhow::anyhow!(
                 "the display didn't download the {what} within {} s",
                 wait.as_secs()
-            )
+            ),
         })?;
         outcome.map_err(anyhow::Error::msg)?;
         Ok(switched)
