@@ -182,7 +182,7 @@ emdx displays remove lobby            # remove from emdx only; the display is un
 emdx pairing-mode -d lobby            # back to Bluetooth pairing mode only (LED blinks blue)
 emdx reset settings -d lobby          # the app's "Reset Settings"
 emdx reset all -d lobby               # the app's "Reset All"
-emdx empty-storage -d lobby           # the app's "empty storage" (or --what network-certs|app-certs)
+emdx empty-storage -d lobby           # the app's "Empty storage": stored images (the screen then shows the stock wallpaper)
 ```
 
 `factory-reset`, `reset` and `empty-storage` ask for confirmation (`--yes` skips it); `pairing-mode` and `displays remove` run immediately. `pairing-mode` sends the value the app sends (`--value`, default 2000; its meaning is unconfirmed). `factory-reset` removes nothing if the display can't be reached (use `emdx displays remove <name>` to remove an unreachable display from emdx only).
@@ -199,9 +199,9 @@ What the other ones did on an EM32DX (software S-RSEDWWC-1050.1):
 
 | | Settings | Content | Network, display PIN, "set up" state | Pairing mode |
 | --- | --- | --- | --- | --- |
-| `reset settings` | only the sleep time back to 20 min | kept | kept | no |
-| `empty-storage` | unchanged | the image on screen stayed | kept | no |
-| `reset all` | content player back to **USB**, screen protection time 01:00, sleep time 20 min | erased (stock wallpaper, after a while) | **kept** | no |
+| `reset settings` | sleep time back to 20 min and background colour to white (about 30 s after the display acknowledges) | kept | kept | no |
+| `empty-storage` | unchanged | erased (the stock wallpaper replaces the image on screen) | kept | no |
+| `reset all` | content player back to **USB**, screen protection time 01:00, sleep time 20 min, orientation **portrait** | erased (stock wallpaper, after a while) | **kept** | no |
 | `pairing-mode` | unchanged | kept | kept | yes (LED blinks blue, no PIN shown) |
 
 So "Reset All" is not a full factory reset (`factory-reset` is). Sending an image afterwards switches the content player back to *mobile* by itself. `emdx reset defaults` is the same as `emdx reset all`, and is what **Reset to default settings** in `emdx serve` sends.

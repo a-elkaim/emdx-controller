@@ -320,13 +320,11 @@ enum Command {
         #[arg(long)]
         item: Option<u32>,
     },
-    /// Erase content (or certificates) stored on the display
+    /// Erase the images and content stored on the display (the app's "Empty storage");
+    /// the screen then shows its stock wallpaper
     EmptyStorage {
         #[command(flatten)]
         device: DeviceArgs,
-        /// What to erase
-        #[arg(long, value_enum, default_value = "files")]
-        what: StorageArg,
         /// Don't ask for confirmation
         #[arg(long)]
         yes: bool,
@@ -395,20 +393,13 @@ impl PlayerSource {
 
 #[derive(Clone, Copy, clap::ValueEnum)]
 enum ResetArg {
-    /// Only the app's "Reset Settings" (on an EM32DX: just the sleep time); content is kept
+    /// Only the app's "Reset Settings" (on an EM32DX: the sleep time and the background
+    /// colour); content is kept
     Settings,
     /// Settings back to default and the stored content deleted (the app's "Reset All";
     /// also `defaults`)
     #[value(alias = "defaults")]
     All,
-}
-
-#[derive(Clone, Copy, clap::ValueEnum)]
-enum StorageArg {
-    /// Downloaded images and content
-    Files,
-    NetworkCerts,
-    AppCerts,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
@@ -677,14 +668,9 @@ async fn run(cli: Cli) -> Result<()> {
                     let device = device.target(display, &saved)?;
                     settings::sleep_mode(&device, value.as_deref()).await
                 }
-                Command::EmptyStorage { device, what, yes } => {
+                Command::EmptyStorage { device, yes } => {
                     let device = device.target(display, &saved)?;
-                    let kind = match what {
-                        StorageArg::Files => mdc::StorageKind::Files,
-                        StorageArg::NetworkCerts => mdc::StorageKind::NetworkCertificates,
-                        StorageArg::AppCerts => mdc::StorageKind::AppCertificates,
-                    };
-                    settings::empty_storage(&device, kind, yes).await
+                    settings::empty_storage(&device, yes).await
                 }
                 Command::Identify { device, output } => {
                     let device = device.target(display, &saved)?;

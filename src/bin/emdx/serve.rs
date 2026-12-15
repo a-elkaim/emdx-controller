@@ -1478,27 +1478,15 @@ async fn refresh_now(State(app): State<App>, Path(name): Path<String>) -> ApiRes
     ok("Refreshing the screen")
 }
 
-#[derive(Deserialize)]
-struct EmptyStorage {
-    what: String,
-}
-
-async fn empty_storage(
-    State(app): State<App>,
-    Path(name): Path<String>,
-    Json(b): Json<EmptyStorage>,
-) -> ApiResult {
-    let kind = match b.what.as_str() {
-        "files" => StorageKind::Files,
-        "network-certs" => StorageKind::NetworkCertificates,
-        "app-certs" => StorageKind::AppCertificates,
-        other => return Err(ApiError::bad_request(format!("unknown storage {other:?}"))),
-    };
+/// The app's "Empty storage": the stored images and content (the display refuses
+/// the certificate kinds of the same command)
+async fn empty_storage(State(app): State<App>, Path(name): Path<String>) -> ApiResult {
     let t = app.target(&name)?;
     let _g = app.lock(&t).await;
     let mut s = settings::connect(&t).await?;
-    s.empty_storage(kind).await?;
+    let erased = s.empty_storage(StorageKind::Files).await;
     s.close().await;
+    erased?;
     ok("Erased")
 }
 
@@ -1584,7 +1572,8 @@ async fn reset(
     s.close().await;
     let what = match kind {
         mdc::ResetKind::Settings => "Settings reset",
-        mdc::ResetKind::All => "Factory reset",
+        // The app's "Reset All": settings and content, network and display PIN kept
+        mdc::ResetKind::All => "Reset to default settings",
     };
     Ok(Json(json!({
         "ok": true,

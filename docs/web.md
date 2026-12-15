@@ -114,7 +114,7 @@ The page uses a JSON API under `/api`, which scripts can use too (same lack of l
 | `GET`/`POST /api/displays/{name}/thumbnail`, `GET …/thumbnail/image` | see [What is on the screen](#see-what-is-on-the-screen) |
 | `POST /api/displays/{name}/change-pin` | set a new display PIN (`newPin`) on the display, then save it |
 | `POST /api/displays/{name}/reset` | `kind`: `settings` (Reset Settings) or `all` (Reset All, not a factory reset) |
-| `POST /api/displays/{name}/empty-storage` | erase stored content (`what`: `files`, `network-certs` or `app-certs`) |
+| `POST /api/displays/{name}/empty-storage` | erase the stored images (the app's "Empty storage") |
 | `POST /api/displays/{name}/pairing-mode` | back to Bluetooth pairing mode |
 | `POST /api/displays/{name}/forget` | factory reset and remove (see [Forget a display](#forget-a-display)) |
 | `GET /api/discover` | displays answering on the network |

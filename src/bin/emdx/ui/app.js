@@ -618,7 +618,7 @@ function renderStatusParts() {
     const btn = e.currentTarget;
     if (!(await confirmDialog(
       `Reset ${d.name} to default settings?`,
-      "Its settings go back to their defaults (on an EM32DX: content player USB, sleep time 20 minutes, screen protection time 01:00) and every image stored on it is deleted: after a while it shows its stock wallpaper. Its network settings and display PIN are kept. This can't be undone.",
+      "Its settings go back to their defaults (on an EM32DX: content player USB, sleep time 20 minutes, screen protection time 01:00, portrait orientation) and every image stored on it is deleted: after a while it shows its stock wallpaper. Its network settings and display PIN are kept. This can't be undone.",
       "Reset and delete content",
     ))) return;
     busy(btn, () => api("POST", `${base}/reset`, { kind: "all" }))

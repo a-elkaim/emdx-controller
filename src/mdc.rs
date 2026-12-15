@@ -818,8 +818,10 @@ impl ResetKind {
 /// What `0x1B/0x74` erases.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StorageKind {
-    /// Downloaded content (images).
+    /// Downloaded content (images). The only kind the app's UI sends.
     Files,
+    /// In the app's code but never sent by it; an EM32DX refuses it (NAK), like
+    /// [`StorageKind::AppCertificates`].
     NetworkCertificates,
     AppCertificates,
 }

@@ -648,14 +648,15 @@ pub(crate) async fn reset(device: &Target, kind: mdc::ResetKind, yes: bool) -> R
     let (what, consequence) = match kind {
         mdc::ResetKind::Settings => (
             "reset the settings of",
-            "The app describes it as \"Reset all device settings to default\". On an EM32DX only the \
-             sleep time went back to its default (20 minutes).",
+            "The app describes it as \"Reset all device settings to default\". On an EM32DX the sleep \
+             time (20 minutes) and the background colour (white) went back to their defaults, \
+             about 30 seconds after the display acknowledged.",
         ),
         mdc::ResetKind::All => (
             "reset to default settings and delete the content of",
             "The app describes it as \"Restores a device to its factory settings\". On an EM32DX it \
              erased the stored content and reset some settings (content player back to USB, daily \
-             refresh 01:00), but kept the network, the display PIN and the \"set up\" state, and \
+             refresh 01:00, sleep time 20 minutes, orientation portrait), but kept the network, the display PIN and the \"set up\" state, and \
              didn't enter pairing mode."),
     };
     if !yes {
@@ -686,9 +687,9 @@ pub(crate) async fn reset(device: &Target, kind: mdc::ResetKind, yes: bool) -> R
     if kind == mdc::ResetKind::All {
         let name = device.name.as_deref().unwrap_or("<name>");
         println!(
-            "   The content player is now USB: run `emdx -d {name} content-player mobile` before \
-             sending images.\n   To set it up again instead: `emdx -d {name} pairing-mode`, then \
-             `emdx setup` with its display PIN as the pairing PIN."
+            "   The content player is now USB: sending an image switches it back to mobile.\n   \
+             To set it up again instead: `emdx -d {name} pairing-mode`, then `emdx setup` with \
+             its display PIN as the pairing PIN."
         );
     }
     Ok(())
@@ -1186,16 +1187,15 @@ pub(crate) async fn change_pin_on_display(device: &Target, new_pin: &str) -> Res
     }
 }
 
-pub(crate) async fn empty_storage(device: &Target, kind: StorageKind, yes: bool) -> Result<()> {
-    let what = match kind {
-        StorageKind::Files => "all images and content stored on",
-        StorageKind::NetworkCertificates => "the network certificates on",
-        StorageKind::AppCertificates => "the app certificates on",
-    };
+/// The app's "Empty storage": the stored images and content. (The certificate kinds
+/// of the same command are refused by the display, and the app never sends them.)
+pub(crate) async fn empty_storage(device: &Target, yes: bool) -> Result<()> {
+    let what = "all images and content stored on";
     if !yes {
         if !std::io::stdin().is_terminal() {
             bail!("pass --yes to erase {what} the display");
         }
+        println!("The screen then shows its stock wallpaper; the next image sent replaces it.");
         if !confirm(
             &mut Terminal,
             &format!("Erase {what} {}?", label(device)),
@@ -1206,7 +1206,9 @@ pub(crate) async fn empty_storage(device: &Target, kind: StorageKind, yes: bool)
         }
     }
     let mut s = connect(device).await?;
-    s.empty_storage(kind).await?;
+    let erased = s.empty_storage(StorageKind::Files).await;
+    s.close().await;
+    erased?;
     println!("✅ Erased");
     Ok(())
 }
