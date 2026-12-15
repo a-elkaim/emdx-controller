@@ -295,6 +295,9 @@ pub(crate) const PAIRING_MODE_HELP: &str = "To put the display in pairing mode, 
     then press the Bluetooth button; the LED should blink blue.";
 
 /// Make a configured display advertise for Bluetooth setup (the app's "Pairing Mode").
+/// The value the app sends to turn pairing mode on (`emdx pairing-mode --value`)
+pub(crate) const PAIRING_MODE_VALUE: u16 = 2000;
+
 pub(crate) async fn pairing_mode(device: &Target, value: u16) -> Result<()> {
     let mut s = connect(device).await?;
     s.turn_on_ble(value).await?;
@@ -894,15 +897,40 @@ fn poe_error(e: mdc::MdcError) -> anyhow::Error {
     }
 }
 
+/// What turning PoE+ on or off did
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PoeChange {
+    /// The state the display reports
+    Now(bool),
+    /// Turned off on the wired network, and the display dropped off the network
+    /// before answering: its wired network went with PoE+, as expected
+    OffAndGone,
+}
+
+/// Said when PoE+ off took the display off the network
+pub(crate) const POE_OFF_GONE: &str = "PoE+ is off. The display dropped off the network \
+    before answering, as expected: its wired network went with PoE+. To reach it again, press \
+    the Bluetooth button on the back of the screen (the LED blinks blue) and set it up again \
+    with its display PIN as the pairing PIN (no factory reset needed).";
+
 /// The app's PoE+ switch (Power and energy saving → PoE+): turning it off is sent
 /// as is; turning it on only on the wired network. On Wi-Fi the app instead sends
-/// you to change the network over Bluetooth, choosing PoE+. Returns the state the
-/// display reports.
-pub(crate) async fn apply_poe_plus(s: &mut Session, on: bool) -> Result<bool> {
-    if on && !s.wired().await.context("reading the network in use")? {
+/// you to change the network over Bluetooth, choosing PoE+.
+pub(crate) async fn apply_poe_plus(s: &mut Session, on: bool) -> Result<PoeChange> {
+    let wired = s.wired().await.context("reading the network in use");
+    if on && !*wired.as_ref().map_err(|e| anyhow::anyhow!("{e:#}"))? {
         bail!(POE_NEEDS_WIRED);
     }
-    s.set_poe_plus(on).await.map_err(poe_error)
+    match s.set_poe_plus(on).await {
+        Ok(state) => Ok(PoeChange::Now(state)),
+        // Off on the wired network: the link can go before the answer does
+        Err(mdc::MdcError::Timeout(_) | mdc::MdcError::Closed | mdc::MdcError::Io(_))
+            if !on && matches!(wired, Ok(true)) =>
+        {
+            Ok(PoeChange::OffAndGone)
+        }
+        Err(e) => Err(poe_error(e)),
+    }
 }
 
 /// Why turning PoE+ off on the wired network is confirmed first (the app doesn't ask)
@@ -922,6 +950,38 @@ pub(crate) async fn poe_plus(device: &Target, value: Option<&str>, yes: bool) ->
         Some(v) => bail!("invalid value {v:?} (on or off)"),
     };
     let mut s = connect(device).await?;
+    // On Wi-Fi, PoE+ needs a new network setup over Bluetooth. Like the app, which
+    // then puts the display in pairing mode itself, offer to do that first.
+    if wanted == Some(true) && std::io::stdin().is_terminal() {
+        let wired = s.wired().await.context("reading the network in use");
+        if matches!(wired, Ok(false)) {
+            s.close().await;
+            println!(
+                "The display is on Wi-Fi, and PoE+ needs the wired network: it has to be set \
+                 up again over Bluetooth, choosing PoE+ (like the ePaper app does)."
+            );
+            if !confirm(
+                &mut Terminal,
+                &format!("Put {} in pairing mode now?", label(device)),
+                true,
+            )? {
+                println!("Nothing changed.");
+                return Ok(());
+            }
+            let mut s = connect(device).await?;
+            let sent = s.turn_on_ble(PAIRING_MODE_VALUE).await;
+            s.close().await;
+            sent?;
+            let name = device.name.as_deref().unwrap_or("<name>");
+            println!("✅ Pairing mode on: the display's LED should blink blue.");
+            println!(
+                "   Plug the PoE+ dongle into its power USB port, then run \
+                 `emdx setup {name} --poe-plus` with its display PIN as the pairing PIN \
+                 (or \"Set up a new display\" in `emdx serve`, choosing PoE+)."
+            );
+            return Ok(());
+        }
+    }
     if wanted == Some(false) && !yes {
         // Read first, then ask with the session closed: a display drops an idle
         // session while someone reads the question
@@ -951,7 +1011,13 @@ pub(crate) async fn poe_plus(device: &Target, value: Option<&str>, yes: bool) ->
     }
     let result = async {
         let state = match wanted {
-            Some(on) => apply_poe_plus(&mut s, on).await?,
+            Some(on) => match apply_poe_plus(&mut s, on).await? {
+                PoeChange::Now(state) => state,
+                PoeChange::OffAndGone => {
+                    println!("✅ {POE_OFF_GONE}");
+                    return Ok(());
+                }
+            },
             None => s.poe_plus().await.map_err(poe_error)?,
         };
         let network = match s.wired().await {

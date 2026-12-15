@@ -200,7 +200,7 @@ enum Command {
         #[command(flatten)]
         device: DeviceArgs,
         /// Value sent with the request (the ePaper app's default; meaning unconfirmed)
-        #[arg(long, default_value_t = 2000)]
+        #[arg(long, default_value_t = settings::PAIRING_MODE_VALUE)]
         value: u16,
     },
     /// Factory reset a display (back to its setup screen, everything erased), then remove it from emdx
@@ -296,9 +296,10 @@ enum Command {
         value: Option<String>,
     },
     /// Show or turn PoE+ on or off (power and data over one Ethernet cable, through a
-    /// PoE+ dongle on the power USB port). Like the ePaper app, it can only be turned
-    /// on when the display is on the wired network: a display on Wi-Fi is set up again
-    /// with `emdx setup --poe-plus`. Turning it off on the wired network is confirmed
+    /// PoE+ dongle on the power USB port). It can only be turned on directly when the
+    /// display is on the wired network: a display on Wi-Fi is set up again with `emdx
+    /// setup --poe-plus`, and `poe-plus on` offers to put it in pairing mode for that
+    /// (as the ePaper app does). Turning it off on the wired network is confirmed
     /// first: the display may lose its connection.
     #[command(name = "poe-plus", alias = "poe")]
     PoePlus {

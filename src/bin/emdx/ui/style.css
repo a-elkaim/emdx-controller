@@ -352,6 +352,14 @@ select { padding-right: 26px; }
 .switch input:checked + span { background: var(--ink); }
 .switch input:checked + span::after { transform: translateX(18px); }
 .switch input:focus-visible + span { outline: 2px solid var(--focus); outline-offset: 2px; }
+/* Waiting for the display to accept the change: a spinner instead of the switch */
+.switch.pending span { visibility: hidden; }
+.switch.pending { cursor: progress; }
+.switch.pending::after {
+  content: ""; position: absolute; inset: 0; margin: auto; width: 14px; height: 14px;
+  border: 2px solid var(--ink-3); border-top-color: transparent; border-radius: 50%;
+  animation: spin .7s linear infinite;
+}
 
 /* Info table */
 .kv { display: grid; grid-template-columns: minmax(120px, auto) minmax(0, 1fr); gap: 6px 18px; margin: 0; }

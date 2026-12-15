@@ -534,8 +534,8 @@ function renderStatusParts() {
     ${st.poePlus === null || st.poePlus === undefined ? "" : `<div class="setting">
       <span class="label">PoE+</span>
       <span class="help">Power and data over one Ethernet cable, through a PoE+ dongle on the power USB port.${st.network === "wifi" && !st.poePlus
-        ? '<span class="hint">The display is on Wi-Fi: PoE+ needs the wired network. Put it in pairing mode and set it up again with “Wired network power and data, PoE+”.</span>' : ""}</span>
-      <span class="control"><label class="switch"><input type="checkbox" data-key="poePlus" ${st.poePlus ? "checked" : ""} ${st.network === "wifi" && !st.poePlus ? "disabled title='Needs the wired network'" : ""}><span></span></label></span>
+        ? '<span class="hint">The display is on Wi-Fi: PoE+ needs the wired network. Turning it on puts the display in pairing mode and opens the setup with PoE+, like the ePaper app.</span>' : ""}</span>
+      <span class="control"><label class="switch"><input type="checkbox" data-key="poePlus" ${st.poePlus ? "checked" : ""} ><span></span></label></span>
     </div>`}
     <div class="setting">
       <span class="label">Screen protection time</span>
@@ -592,6 +592,22 @@ function renderStatusParts() {
         "Once it falls asleep, it can't be woken over the network, not even with Wake (Wake-on-LAN): someone has to press its power button.",
         "Use deep sleep",
       ))) { el.value = s.settings[key] ?? ""; return; }
+      // PoE+ on from Wi-Fi: a new network setup over Bluetooth, choosing PoE+. Like the
+      // app, put the display in pairing mode first, then open the setup for it.
+      if (key === "poePlus" && value === true && s.settings.network === "wifi") {
+        el.checked = false;
+        if (!(await confirmDialog(
+          `Set ${d.name} up with PoE+?`,
+          "It is on Wi-Fi, and PoE+ needs the wired network: it has to be set up again over Bluetooth, choosing PoE+. It is put in pairing mode now (its LED blinks blue), then the setup opens: plug the PoE+ dongle into its power USB port, and use its display PIN as the pairing PIN.",
+          "Pairing mode and setup",
+        ))) return;
+        try {
+          await busy(null, () => api("POST", `${base}/pairing-mode`), { quiet: !state.bluetooth });
+        } catch { return; }
+        // Without Bluetooth here, the setup is done elsewhere (the message says so)
+        if (state.bluetooth) openProvision({ network: "poe-plus", name: d.name });
+        return;
+      }
       // PoE+ off over the wired network: it may lose its connection (the app doesn't ask)
       if (key === "poePlus" && value === false && s.settings.network === "wired" && !(await confirmDialog(
         `Turn PoE+ off on ${d.name}?`,
@@ -599,17 +615,20 @@ function renderStatusParts() {
         "Turn PoE+ off",
       ))) { el.checked = true; return; }
       el.disabled = true;
+      // A switch shows a spinner, not its new position, until the display accepts the change
+      const sw = el.type === "checkbox" ? el.closest(".switch") : null;
+      if (sw) { el.checked = !value; sw.classList.add("pending"); }
       try {
         await busy(null, () => api("PUT", `${base}/settings`, { [key]: value }));
+        if (sw) el.checked = value;
         s.settings[key] = value;
         // The display redraws, then posts a new thumbnail by itself
         if (key === "orientation") waitForNewThumb(d.name);
         // Sleep mode and Sleep after set each other: read both back
         if (key === "sleepMode") refreshStatus(d.name);
       } catch {
-        if (el.type === "checkbox") el.checked = !el.checked;
-        else el.value = s.settings[el.dataset.key] ?? "";
-      } finally { el.disabled = false; }
+        if (!sw) el.value = s.settings[el.dataset.key] ?? "";
+      } finally { el.disabled = false; sw?.classList.remove("pending"); }
     };
   });
   $("#s-refresh-now").onclick = (e) => busy(e.currentTarget, () => api("POST", `${base}/refresh-now`));
@@ -1567,10 +1586,16 @@ $("#form-add").addEventListener("submit", async (e) => {
 // ─── Bluetooth setup ─────────────────────────────────────────────────────────
 
 let provisionAddress = null;
+/** The saved display this setup is for (opened from its PoE+ switch): it may keep its name */
+let provisionReplaces = null;
 
-function openProvision() {
+/** The setup dialog; `prefill` sets the network and name (PoE+ asked from a display) */
+function openProvision(prefill = {}) {
   const form = $("#form-provision");
   form.reset();
+  if (prefill.network) form.elements.network.value = prefill.network;
+  if (prefill.name) form.elements.name.value = prefill.name;
+  provisionReplaces = prefill.name ?? null;
   provisionAddress = null;
   $("#scan-list").innerHTML = "";
   $("#scan-status").textContent = "";
@@ -1788,7 +1813,7 @@ $("#form-provision").addEventListener("submit", async (e) => {
   const form = e.target, f = new FormData(form), err = $(".form-error", form);
   err.hidden = true;
   const body = {
-    name: f.get("name").trim(), address: provisionAddress,
+    name: f.get("name").trim(), replaces: provisionReplaces, address: provisionAddress,
     pairingPin: f.get("pairingPin").trim() || null,
     network: f.get("network"),
     ssid: f.get("network") === "wifi" ? f.get("ssid").trim() || null : null,
@@ -1891,7 +1916,7 @@ function openAbout() {
     : "";
   $("#dlg-about").showModal();
 }
-$("#btn-provision").onclick = openProvision;
+$("#btn-provision").onclick = () => openProvision();
 
 (async () => {
   try {

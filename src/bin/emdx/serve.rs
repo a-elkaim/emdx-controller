@@ -1072,6 +1072,8 @@ async fn set_settings(
     let _g = app.lock(&t).await;
     let mut s = settings::connect(&t).await?;
     let mut changed = Vec::new();
+    // PoE+ off took the display off the network (see `settings::PoeChange`)
+    let mut gone = false;
     // One after the other; a failure says what was applied before it
     let applied: anyhow::Result<()> = async {
         if let Some(v) = player {
@@ -1111,7 +1113,9 @@ async fn set_settings(
             changed.push("sleep after a content update");
         }
         if let Some(on) = b.poe_plus {
-            settings::apply_poe_plus(&mut s, on).await?;
+            if settings::apply_poe_plus(&mut s, on).await? == settings::PoeChange::OffAndGone {
+                gone = true;
+            }
             changed.push("PoE+");
         }
         Ok(())
@@ -1128,6 +1132,14 @@ async fn set_settings(
     }
     if changed.is_empty() {
         return Err(ApiError::bad_request("nothing to change"));
+    }
+    if gone {
+        return ok(
+            "PoE+ is off. The display dropped off the network before answering, as expected: \
+             its wired network went with PoE+. To reach it again, press the Bluetooth button on \
+             the back of the screen (the LED blinks blue) and use Set up a new display, with \
+             its display PIN as the pairing PIN.",
+        );
     }
     ok(format!("Updated {}", changed.join(", ")))
 }
@@ -1564,7 +1576,7 @@ async fn pairing_mode(State(app): State<App>, Path(name): Path<String>) -> ApiRe
     let t = app.target(&name)?;
     let _g = app.lock(&t).await;
     let mut s = settings::connect(&t).await?;
-    s.turn_on_ble(2000).await?;
+    s.turn_on_ble(settings::PAIRING_MODE_VALUE).await?;
     s.close().await;
     ok("Pairing mode on: the LED should blink blue. Set it up again with \"Set up a new display\".")
 }
