@@ -117,7 +117,8 @@ pub(crate) async fn reach(device: &Target) -> Result<Target> {
         if tokio::time::Instant::now() >= deadline {
             bail!(
                 "{} didn't answer within {} seconds of Wake-on-LAN ({last}). It may be in \
-                 deep sleep (only its power button wakes it), off, or on another network.",
+                 deep sleep mode or asleep on the wired network (Wake-on-LAN can't wake it there: \
+                 press its power button), off, or on another network.",
                 label(&t),
                 WAKE_PATIENCE.as_secs()
             );

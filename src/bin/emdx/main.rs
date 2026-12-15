@@ -604,6 +604,7 @@ async fn run(cli: Cli) -> Result<()> {
                     emdx_controller::say!("🔄 Sending Wake-on-LAN to {mac}...");
                     wol::wake(&mac, host.as_deref()).await?;
                     emdx_controller::say!("✅ Magic packet sent");
+                    emdx_controller::say!("   {WAKE_LIMITS}");
                     Ok(())
                 }
                 Command::Sleep { all: true, .. } => {
@@ -1003,8 +1004,16 @@ async fn wake(device: &Target) -> Result<Vec<String>> {
         bail!("no MAC address saved (add one with `emdx add {name} --manual`)");
     };
     wol::wake(mac, Some(&device.host)).await?;
-    Ok(vec![format!("✅ Wake-on-LAN sent to {mac}")])
+    Ok(vec![
+        format!("✅ Wake-on-LAN sent to {mac}"),
+        format!("   {WAKE_LIMITS}"),
+    ])
 }
+
+/// What Wake-on-LAN can and can't wake, said whenever it is sent on request
+pub(crate) const WAKE_LIMITS: &str = "It wakes a display on Wi-Fi in sleep mode. Not one in \
+    deep sleep mode, nor one on the wired network, PoE+ or Ethernet dongle (Wake-on-LAN \
+    doesn't work there): press their power button.";
 
 /// `emdx change-pin`: on the display, then in the saved settings
 async fn change_pin(device: &Target, new_pin: Option<String>) -> Result<()> {
@@ -1039,17 +1048,23 @@ async fn change_pin(device: &Target, new_pin: Option<String>) -> Result<()> {
 
 /// Sleep now, like the app's "Sleep": only the power command, no setting changed
 async fn sleep(device: &Target) -> Result<Vec<String>> {
-    let standby = Device::new(&device.host, &device.pin).sleep_now().await?;
-    Ok(vec![sleep_message(standby).into()])
+    let before = Device::new(&device.host, &device.pin).sleep_now().await?;
+    Ok(vec![sleep_message(before).into()])
 }
 
-/// What waking it takes, from its network standby setting (read before sleeping)
-pub(crate) fn sleep_message(standby: Option<bool>) -> &'static str {
-    match standby {
-        Some(true) => "✅ Asleep: `emdx wake` (Wake-on-LAN) or any command wakes it",
-        Some(false) => {
+/// What waking it takes, from what it said before sleeping
+pub(crate) fn sleep_message(before: mdc::BeforeSleep) -> &'static str {
+    match before.wake_by() {
+        Some(mdc::WakeBy::Network) => {
+            "✅ Asleep: `emdx wake` (Wake-on-LAN) or any command wakes it"
+        }
+        Some(mdc::WakeBy::PowerButton) if before.network_standby == Some(false) => {
             "✅ Asleep, in deep sleep mode (network standby off): press its power button to \
              wake it, the network can't"
+        }
+        Some(mdc::WakeBy::PowerButton) => {
+            "✅ Asleep. It is on the wired network, where Wake-on-LAN doesn't wake it: press \
+             its power button to wake it"
         }
         None => "✅ Asleep",
     }

@@ -1682,13 +1682,70 @@ impl Device {
 
     /// Read network standby, then sleep: `Some(false)` means it is now in deep sleep
     /// (only its power button wakes it), `None` that the setting couldn't be read.
-    pub async fn sleep_now(&self) -> Result<Option<bool>> {
+    pub async fn sleep_now(&self) -> Result<BeforeSleep> {
         self.with_session(DEFAULT_CONNECT_TIMEOUT, async |s| {
-            let standby = s.network_standby().await;
+            // Read only, to say what will wake it
+            let network_standby = s.network_standby().await;
+            let network = match s.wired().await {
+                Ok(false) => Some(SleepNetwork::WiFi),
+                Ok(true) => match s.poe_plus().await {
+                    Ok(true) => Some(SleepNetwork::PoePlus),
+                    Ok(false) => Some(SleepNetwork::Wired),
+                    // No PoE+ at all: its wired network is the data-port dongle
+                    Err(MdcError::Nak { .. }) => Some(SleepNetwork::Wired),
+                    Err(_) => None,
+                },
+                Err(_) => None,
+            };
             s.power_off().await?;
-            Ok(standby)
+            Ok(BeforeSleep {
+                network_standby,
+                network,
+            })
         })
         .await
+    }
+}
+
+/// The network a display was on when it went to sleep
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SleepNetwork {
+    WiFi,
+    /// An Ethernet dongle on the data USB port
+    Wired,
+    /// The PoE+ dongle on the power USB port
+    PoePlus,
+}
+
+/// What a display said just before going to sleep ([`Device::sleep_now`])
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BeforeSleep {
+    pub network_standby: Option<bool>,
+    pub network: Option<SleepNetwork>,
+}
+
+/// How a sleeping display can be woken
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WakeBy {
+    /// Wake-on-LAN (or any command, which sends it): on Wi-Fi with network standby on
+    Network,
+    /// Only its power button: deep sleep (network standby off), or asleep on the wired
+    /// network (PoE+ or Ethernet dongle), where an EM32DX answered nothing (neither
+    /// emdx's Wake-on-LAN nor the app's woke it)
+    PowerButton,
+}
+
+impl BeforeSleep {
+    pub fn wake_by(&self) -> Option<WakeBy> {
+        match (self.network_standby, self.network) {
+            (Some(false), _) | (_, Some(SleepNetwork::Wired | SleepNetwork::PoePlus)) => {
+                Some(WakeBy::PowerButton)
+            }
+            (Some(true), Some(SleepNetwork::WiFi)) => Some(WakeBy::Network),
+            _ => None,
+        }
     }
 }
 
@@ -2257,5 +2314,27 @@ mod settings_tests {
             panic!("not a frame");
         };
         assert_eq!(resp.payload, [sub::BG_COLOR]);
+    }
+}
+
+#[cfg(test)]
+mod wake_by_tests {
+    use super::*;
+
+    #[test]
+    fn what_wakes_a_sleeping_display() {
+        let at = |standby, network| BeforeSleep {
+            network_standby: standby,
+            network,
+        }
+        .wake_by();
+        use SleepNetwork::*;
+        assert_eq!(at(Some(true), Some(WiFi)), Some(WakeBy::Network));
+        assert_eq!(at(Some(false), Some(WiFi)), Some(WakeBy::PowerButton));
+        // Wired, with PoE+ or not: the power button, network standby or not
+        assert_eq!(at(Some(true), Some(PoePlus)), Some(WakeBy::PowerButton));
+        assert_eq!(at(None, Some(PoePlus)), Some(WakeBy::PowerButton));
+        assert_eq!(at(Some(true), Some(Wired)), Some(WakeBy::PowerButton));
+        assert_eq!(at(None, None), None);
     }
 }

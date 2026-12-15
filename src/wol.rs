@@ -39,6 +39,9 @@ pub fn magic_packet(mac: [u8; 6]) -> Vec<u8> {
 ///   leaves through one network only);
 /// - to the display's address `host`, like the app.
 ///
+/// It only wakes a display on Wi-Fi: asleep on the wired network (PoE+ or Ethernet
+/// dongle), an EM32DX answers nothing, and only its power button wakes it.
+///
 /// Nothing answers a magic packet: whether the display woke up shows when it answers.
 /// (The app's other wake, a key sent to the low power Wi-Fi chip's own address, is only
 /// for displays that report that chip.)

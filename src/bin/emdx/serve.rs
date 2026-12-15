@@ -1303,21 +1303,37 @@ async fn wake(State(app): State<App>, Path(name): Path<String>) -> ApiResult {
         .mac
         .ok_or_else(|| ApiError::bad_request("no MAC address saved for this display"))?;
     wol::wake(&mac, Some(&t.host)).await?;
-    ok(format!("Wake-on-LAN sent to {mac}"))
+    ok(format!(
+        "Wake-on-LAN sent to {mac}. It doesn't wake a display in deep sleep mode or on \
+         the wired network: press its power button"
+    ))
 }
 
 async fn sleep(State(app): State<App>, Path(name): Path<String>) -> ApiResult {
     let t = app.target(&name)?;
     let _g = app.lock(&t).await;
-    let standby = Device::new(&t.host, &t.pin).sleep_now().await?;
+    let before = Device::new(&t.host, &t.pin).sleep_now().await?;
+    let deep = before.network_standby == Some(false);
     Ok(Json(json!({
         "ok": true,
-        "message": match standby {
-            Some(true) => "Asleep: Wake (Wake-on-LAN) or any action wakes it",
-            Some(false) => "Asleep, in deep sleep mode: press its power button to wake it",
+        "message": match before.wake_by() {
+            Some(mdc::WakeBy::Network) => "Asleep: Wake (Wake-on-LAN) or any action wakes it",
+            Some(mdc::WakeBy::PowerButton) if deep => {
+                "Asleep, in deep sleep mode: press its power button to wake it"
+            }
+            Some(mdc::WakeBy::PowerButton) => {
+                "Asleep, on the wired network, where Wake-on-LAN doesn't work: press its \
+                 power button to wake it"
+            }
             None => "Asleep",
         },
-        "deepSleep": standby == Some(false),
+        "deepSleep": deep,
+        // Why only the power button wakes it, if so: `deep-sleep` or `wired`
+        "powerButtonOnly": match before.wake_by() {
+            Some(mdc::WakeBy::PowerButton) if deep => Some("deep-sleep"),
+            Some(mdc::WakeBy::PowerButton) => Some("wired"),
+            _ => None,
+        },
     })))
 }
 

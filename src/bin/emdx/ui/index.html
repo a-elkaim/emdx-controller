@@ -333,9 +333,7 @@
   <dialog id="dlg-deep-sleep" class="sheet narrow">
     <form method="dialog" id="form-deep-sleep" class="stack">
       <h3 id="deep-sleep-title"></h3>
-      <p class="notice warn">Its sleep mode is <strong>deep sleep</strong> (network standby off): once
-        asleep, it can't be woken up over the network, not even with <strong>Wake</strong>
-        (Wake-on-LAN). Someone has to press its <strong>power button</strong>.</p>
+      <p class="notice warn" id="deep-sleep-text"></p>
       <label class="check"><input type="checkbox" name="skip"><span>Don't show this again</span></label>
       <div class="actions">
         <button class="btn ghost" value="cancel">Cancel</button>

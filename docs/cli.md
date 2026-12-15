@@ -135,13 +135,13 @@ This is the same mechanism the Samsung app uses.
 ```bash
 emdx status                 # battery, identity, network, current settings
 emdx wake                   # Wake-on-LAN
-emdx sleep                  # sleep now, like the app's Sleep (in deep sleep mode, only its power button wakes it)
+emdx sleep                  # sleep now, like the app's Sleep (in deep sleep mode or on the wired network, only its power button wakes it)
 emdx status --all           # every saved display, in parallel (also: wake --all, sleep --all)
 ```
 
 A sleeping display drops off the network. Settings and maintenance commands wake it with Wake-on-LAN and retry when it doesn't answer, and image/slideshow/schedule/`thumbnail` commands wake it first and wait for it like the others (unless `--no-wake` on `thumbnail`), which needs its MAC address (found automatically in most cases). `status`, `sleep`, `content-player` and `identify` connect directly without waking it first.
 
-Waking sends a Wake-on-LAN magic packet three times, as a missed packet leaves the display asleep: broadcast on every network of this computer (not only the default one) and sent to the display's address, like the app. Your firewall must let it out (UDP 9). It only works in sleep mode (network standby on) and, as seen on an EM32DX, while the display is on Wi-Fi: asleep on wired PoE+ it answered nothing, to emdx or to the app, and only its power button woke it.
+Waking sends a Wake-on-LAN magic packet three times, as a missed packet leaves the display asleep: broadcast on every network of this computer (not only the default one) and sent to the display's address, like the app. Your firewall must let it out (UDP 9). It only works in sleep mode (network standby on), on Wi-Fi. **On the wired network, Wake-on-LAN doesn't work**, with the PoE+ dongle or the data-port Ethernet dongle: seen on an EM32DX, asleep there it answered nothing, to emdx or to the ePaper app, and only its power button woke it. `emdx sleep` says which applies (it reads the sleep mode and the network first), and `emdx wake` reminds it.
 
 ## Change the display settings
 

@@ -68,7 +68,7 @@ The image route only serves files `emdx` itself saved under its thumbnail direct
 
 ## Check the status, wake it up or put it to sleep
 
-The page reads the display when you select it: reachable or not, battery, and **About this display** (model, serial, software, MACs, orientation, background colour, clock, setup state, unique IDs). **Refresh status**, **Wake** and **Sleep** are at the top. **Sleep** puts the display to sleep now, like the app's Sleep, without changing any setting: whether the network can wake it again depends on its sleep mode. In **deep sleep** mode (network standby off) it warns first, since only the display's power button wakes it then (the warning can be turned off).
+The page reads the display when you select it: reachable or not, battery, and **About this display** (model, serial, software, MACs, orientation, background colour, clock, setup state, unique IDs). **Refresh status**, **Wake** and **Sleep** are at the top. **Sleep** puts the display to sleep now, like the app's Sleep, without changing any setting: whether the network can wake it again depends on its sleep mode and network. In **deep sleep** mode (network standby off), and on the **wired network**, it warns first, since only the display's power button wakes it then (the warning can be turned off). **Wake** sends Wake-on-LAN, which wakes a display on Wi-Fi in sleep mode only: not on the wired network, PoE+ or Ethernet dongle (seen on an EM32DX: neither emdx nor the ePaper app woke it). When the display can't be reached, the advice shown says so for a display last seen on the wired network.
 
 ![The display header (reachable, battery, actions) and About this display](screenshots/web-status.png)
 
@@ -105,7 +105,7 @@ The page uses a JSON API under `/api`, which scripts can use too (same lack of l
 | `POST /api/displays/{name}/default` | make it the default |
 | `GET /api/displays/{name}/status` | reachable, battery, identity and settings |
 | `PUT /api/displays/{name}/settings` | change settings (the fields of the Display settings card) |
-| `POST /api/displays/{name}/wake`, `…/sleep` | Wake-on-LAN; sleep now (`deepSleep`: whether only its power button wakes it) |
+| `POST /api/displays/{name}/wake`, `…/sleep` | Wake-on-LAN; sleep now (`deepSleep`: in deep sleep mode; `powerButtonOnly`: `deep-sleep` or `wired` when only its power button wakes it, else null) |
 | `POST /api/displays/{name}/image` | show an image (multipart form, the file in an `image` field; `?fill=true` to crop) |
 | `POST /api/displays/{name}/slideshow`, `…/schedule` | send a slideshow or a schedule (multipart forms, like the page sends them) |
 | `GET`/`PUT /api/displays/{name}/slideshow/saved`, `GET …/slideshow/image/{id}`, `POST …/slideshow/send` | the saved slideshow of the editor, its images, and sending it |

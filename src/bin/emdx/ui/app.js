@@ -60,21 +60,39 @@ async function busy(btn, fn, { quiet = false } = {}) {
 const SKIP_DEEP_SLEEP_WARNING = "emdx.skipDeepSleepWarning";
 const DEEP_SLEEP_KEY = (name) => `emdx.deepSleep.${name}`;
 
-/** Whether this browser put the display in deep sleep (cleared once it answers again) */
-function inDeepSleep(name) { return localStorageGet(DEEP_SLEEP_KEY(name)) === "1"; }
-function setDeepSleep(name, on) {
-  try { on ? localStorage.setItem(DEEP_SLEEP_KEY(name), "1") : localStorage.removeItem(DEEP_SLEEP_KEY(name)); } catch { /* private mode */ }
+/**
+ * Why only its power button can wake the display this browser put to sleep:
+ * `deep-sleep` or `wired` (Wake-on-LAN doesn't work on the wired network), else null.
+ * Cleared once it answers again.
+ */
+function inDeepSleep(name) {
+  const v = localStorageGet(DEEP_SLEEP_KEY(name));
+  return v === "1" ? "deep-sleep" : v === "poe-plus" ? "wired" : v || null;
 }
+function setDeepSleep(name, reason) {
+  try { reason ? localStorage.setItem(DEEP_SLEEP_KEY(name), reason) : localStorage.removeItem(DEEP_SLEEP_KEY(name)); } catch { /* private mode */ }
+}
+
+/** The network each display was last seen on (`{network, poePlus}`), kept while it is unreachable */
+const lastNetwork = {};
+const onWired = (name) => lastNetwork[name]?.network === "wired";
 
 /**
  * Sleeping in deep sleep mode can't be undone over the network: say so, unless
  * this browser was told not to ask again.
  */
-function confirmDeepSleep(name) {
+function confirmDeepSleep(name, reason = "deep-sleep") {
   if (localStorageGet(SKIP_DEEP_SLEEP_WARNING) === "1") return Promise.resolve(true);
   const dlg = $("#dlg-deep-sleep"), form = $("#form-deep-sleep");
   form.reset();
   $("#deep-sleep-title").textContent = `Put ${name} to sleep?`;
+  $("#deep-sleep-text").innerHTML = reason === "wired"
+    ? `It is on the <strong>wired network</strong> (PoE+ or Ethernet dongle): once asleep, it can't be
+      woken up over the network, not even with <strong>Wake</strong> (Wake-on-LAN only works on
+      Wi-Fi). Someone has to press its <strong>power button</strong>.`
+    : `Its sleep mode is <strong>deep sleep</strong> (network standby off): once asleep, it can't
+      be woken up over the network, not even with <strong>Wake</strong> (Wake-on-LAN). Someone has
+      to press its <strong>power button</strong>.`;
   return new Promise((resolve) => {
     dlg.onclose = () => {
       const ok = dlg.returnValue === "ok";
@@ -206,6 +224,7 @@ async function refreshStatus(name, again = true) {
     const read = await api("GET", `/api/displays/${enc(name)}/status`);
     if (!display(name)) return forgetStatus(name); // removed meanwhile
     state.status[name] = read;
+    if (read.settings) lastNetwork[name] = { network: read.settings.network, poePlus: read.settings.poePlus };
     // The display may have been found at a new address while connecting
     const d = display(name);
     if (d && state.status[name].host && state.status[name].host !== d.host) {
@@ -288,7 +307,7 @@ function renderDetail() {
       </div>
       <div class="quick">
         <button class="btn" id="a-refresh" title="Read the display's status again">Refresh status</button>
-        <button class="btn" id="a-wake" ${d.mac ? "" : "disabled title='No MAC address saved'"}>Wake</button>
+        <button class="btn" id="a-wake" ${d.mac ? "title='Wake-on-LAN: wakes it on Wi-Fi in sleep mode; not in deep sleep mode, nor on the wired network (power button only there)'" : "disabled title='No MAC address saved'"}>Wake</button>
         <button class="btn" id="a-sleep" title="Sleep now, like the app's Sleep (no setting is changed)">Sleep</button>
         <button class="btn" id="a-identify" title="Show this display's name and details on it">Identify</button>
         <button class="btn" id="a-network" title="Name, IP address, PIN and MAC address emdx uses to reach it">EMDX Settings</button>
@@ -375,11 +394,14 @@ function wireDetail(d) {
     busy(e.currentTarget, () => api("POST", `${base}/wake`)).then(() => setTimeout(() => refreshStatus(d.name), 8000));
   $("#a-sleep").onclick = async (e) => {
     const btn = e.currentTarget;
-    // Only a display in deep sleep mode can't be woken over the network afterwards
-    const deep = state.status[d.name]?.settings?.networkStandby === false;
-    if (deep && !(await confirmDeepSleep(d.name))) return;
+    // Can't be woken over the network afterwards: in deep sleep mode, or on the wired
+    // network (where Wake-on-LAN doesn't work)
+    const st = state.status[d.name]?.settings;
+    const reason = st?.networkStandby === false ? "deep-sleep"
+      : st?.network === "wired" ? "wired" : null;
+    if (reason && !(await confirmDeepSleep(d.name, reason))) return;
     busy(btn, () => api("POST", `${base}/sleep`))
-      .then((r) => { setDeepSleep(d.name, !!r?.deepSleep); return refreshStatus(d.name); })
+      .then((r) => { setDeepSleep(d.name, r?.powerButtonOnly ?? (r?.deepSleep ? "deep-sleep" : null)); return refreshStatus(d.name); })
       .catch(() => {});
   };
   $("#a-identify").onclick = (e) => busy(e.currentTarget, () => api("POST", `${base}/identify`));
@@ -461,12 +483,16 @@ function renderStatusParts() {
   $$("#detail .grid > .card").forEach((c) => { c.classList.toggle("disabled", down); c.inert = down; });
   for (const id of ["#a-sleep", "#a-identify"]) $(id).disabled = down;
   if (!down) setDeepSleep(d.name, false);
-  const advice = inDeepSleep(d.name)
+  const slept = inDeepSleep(d.name);
+  const advice = slept === "deep-sleep"
     ? `It was put to sleep in <strong>deep sleep</strong> mode: only its <strong>power button</strong> wakes it
       (Wake-on-LAN can't). Press it, then <strong>Refresh status</strong>.`
-    : `It may be asleep: try <strong>Wake</strong>${d.mac ? "" : " (needs a MAC address)"}, then
-      <strong>Refresh status</strong>. If it is in <strong>deep sleep</strong>, only its
-      <strong>power button</strong> wakes it.`;
+    : slept === "wired" || onWired(d.name)
+      ? `It is on the <strong>wired network</strong>, where Wake-on-LAN doesn't work: if it is asleep,
+        only its <strong>power button</strong> wakes it. Press it, then <strong>Refresh status</strong>.`
+      : `It may be asleep: try <strong>Wake</strong>${d.mac ? "" : " (needs a MAC address)"}, then
+        <strong>Refresh status</strong>. If it is in <strong>deep sleep</strong>, only its
+        <strong>power button</strong> wakes it.`;
   // Reachable but refusing the PIN: waking it won't help, and each try counts
   const refused = {
     blocked: `${esc(d.name)} answers, but refuses logins after too many wrong PINs. Wait a few

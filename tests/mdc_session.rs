@@ -150,17 +150,17 @@ async fn push_content_selects_the_mobile_player_when_needed() {
 async fn sleep_sends_only_the_power_command_like_the_app() {
     let mock = common::start("1", Behavior::Normal).await;
     device(mock.port, "1").power_off().await.unwrap();
-    // Reads network standby to say whether the network can wake it, changes nothing
-    let standby = device(mock.port, "1").sleep_now().await.unwrap();
-    assert_eq!(standby, Some(true));
-    assert_eq!(
-        mock.commands(),
-        vec![
-            (cmd::POWER, vec![0x00]),
-            (cmd::NETWORK_STANDBY, vec![]),
-            (cmd::POWER, vec![0x00]),
-        ]
-    );
+    // Reads network standby and the network to say what can wake it, changes nothing
+    let before = device(mock.port, "1").sleep_now().await.unwrap();
+    assert_eq!(before.network_standby, Some(true));
+    let cmds = mock.commands();
+    assert_eq!(cmds.first(), Some(&(cmd::POWER, vec![0x00])));
+    assert_eq!(cmds.last(), Some(&(cmd::POWER, vec![0x00])));
+    // In between, reads only: a command and at most its sub-command, no value set
+    for (c, data) in &cmds[1..cmds.len() - 1] {
+        assert!(data.len() <= 1, "not a read: {c:#04X} {data:02X?}");
+    }
+    assert!(cmds.contains(&(cmd::NETWORK_STANDBY, vec![])));
 }
 
 #[tokio::test]
