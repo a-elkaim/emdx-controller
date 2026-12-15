@@ -688,7 +688,6 @@ async fn run(cli: Cli) -> Result<()> {
                 }
                 Command::Identify { device, output } => {
                     let device = device.target(display, &saved)?;
-                    emdx_controller::say!("🔄 Connecting to {}...", label(&device));
                     let title = device.name.clone().unwrap_or_else(|| device.host.clone());
                     let jpeg = identification_image(&device, &title, None).await?;
                     match output {
@@ -1476,6 +1475,18 @@ pub(crate) async fn identification_image(
     network: Option<(&str, String)>,
 ) -> Result<Vec<u8>> {
     let mut s = settings::connect(device).await?;
+    // Not given (only setup knows the Wi-Fi network's name): what the display reports
+    let network = match network {
+        Some(row) => Some(row),
+        None => match s.wired().await {
+            Ok(false) => Some(("Network", "Wi-Fi".to_string())),
+            Ok(true) if s.poe_plus().await.unwrap_or(false) => {
+                Some(("Network", "Wired, PoE+".to_string()))
+            }
+            Ok(true) => Some(("Network", "Wired".to_string())),
+            Err(_) => None,
+        },
+    };
     let portrait = s.portrait().await.unwrap_or(true);
     let device_name = s.device_name().await.ok();
     let serial = s.serial_number().await.ok();
