@@ -631,10 +631,19 @@ pub(crate) async fn factory_reset(device: &Target, yes: bool) -> Result<()> {
             return Ok(());
         }
     }
-    let mut check = ThumbnailCheck::start(device).await?;
-    let lines = forget_on_display(device, &mut check).await;
-    check.stop();
-    let lines = lines?;
+    let lines = async {
+        let mut check = ThumbnailCheck::start(device).await?;
+        let lines = forget_on_display(device, &mut check).await;
+        check.stop();
+        lines
+    }
+    .await
+    .with_context(|| {
+        format!(
+            "{name} was not factory reset and is still saved in emdx (if it can't be reached \
+             any more, `emdx displays remove {name}` removes it from emdx only)"
+        )
+    })?;
     for line in lines {
         println!("✅ {line}");
     }
