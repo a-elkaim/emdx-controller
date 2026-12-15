@@ -49,6 +49,8 @@ default = ["ble"]
 ble = ["dep:bluer"]
 
 [dev-dependencies]
+# Paused time in tests of retries
+tokio = { version = "1", features = ["test-util"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "multipart"] }
 tempfile = "3"
 

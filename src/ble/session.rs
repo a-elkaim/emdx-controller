@@ -4,6 +4,8 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 
+use crate::mdc::Hex;
+
 use super::proto::{self, cmd, op, AuthResult, Challenge, DeviceStatus, NetworkAddress, StaticIp};
 
 /// A connected GATT link to the display's command characteristic.
@@ -15,6 +17,16 @@ pub trait Link {
     async fn write(&mut self, frame: &[u8]) -> Result<()>;
     /// Next notification from the command characteristic.
     async fn recv(&mut self) -> Result<Vec<u8>>;
+}
+
+/// Commands whose frames carry secrets, never logged: the PIN challenge and answer
+/// (a 6-digit PIN is quickly guessed from them), Wi-Fi credentials and certificates
+fn is_secret(command: u8) -> bool {
+    cmd::is_auth(command)
+        || matches!(
+            command,
+            cmd::WIFI | cmd::WRITE_CA_CERT | cmd::WRITE_CLIENT_CERT | cmd::WRITE_EAP_CONFIG
+        )
 }
 
 /// Delay between chunks of a fragmented write (the app uses 200 ms).
@@ -42,17 +54,35 @@ impl<L: Link> BleSession<L> {
 
     /// Send a command and return the data of its successful reply.
     pub async fn request(&mut self, command: u8, data: &[u8], op: u8) -> Result<Vec<u8>> {
+        // Sending can hang too, on a link the display dropped: the whole exchange gets
+        // the reply time, plus the pauses between chunks
         let frames = proto::encode_request(command, data, op, self.link.mtu())?;
+        let limit = self.reply_timeout + CHUNK_DELAY * frames.len() as u32;
+        tokio::time::timeout(limit, self.exchange(command, frames))
+            .await
+            .with_context(|| format!("no reply from the display to BLE command {command}"))?
+    }
+
+    async fn exchange(&mut self, command: u8, frames: Vec<Vec<u8>>) -> Result<Vec<u8>> {
         let chunked = frames.len() > 1;
+        let secret = is_secret(command);
         for frame in &frames {
             if chunked {
                 tokio::time::sleep(CHUNK_DELAY).await;
+            }
+            match secret {
+                true => tracing::trace!(command, len = frame.len(), "BLE → (not logged)"),
+                false => tracing::trace!(command, frame = %Hex(frame), "BLE →"),
             }
             self.link.write(frame).await?;
         }
         let wait = async {
             loop {
                 let frame = self.link.recv().await?;
+                match secret {
+                    true => tracing::trace!(command, len = frame.len(), "BLE ← (not logged)"),
+                    false => tracing::trace!(command, frame = %Hex(&frame), "BLE ←"),
+                }
                 let Some(reply) = self.reassembler.feed(&frame)? else {
                     continue; // more fragments to come
                 };
@@ -60,6 +90,12 @@ impl<L: Link> BleSession<L> {
                     continue; // late reply to an earlier command
                 }
                 if reply.status != 0 {
+                    tracing::debug!(
+                        command,
+                        status = reply.status,
+                        meaning = proto::status_name(reply.status),
+                        "BLE command refused"
+                    );
                     return Err(proto::ProtoError::Status {
                         command,
                         status: reply.status,
@@ -69,9 +105,7 @@ impl<L: Link> BleSession<L> {
                 return Ok(reply.data);
             }
         };
-        tokio::time::timeout(self.reply_timeout, wait)
-            .await
-            .with_context(|| format!("no reply from the display to BLE command {command}"))?
+        wait.await
     }
 
     async fn get(&mut self, command: u8) -> Result<Vec<u8>> {
@@ -257,14 +291,54 @@ pub async fn configure_network<L: Link>(
             }
         })?,
     }
-    match address {
-        Some(ip) => s
-            .set_static_ip(ip)
-            .await
-            .with_context(|| format!("sending the fixed address {ip}")),
-        None => s.set_dhcp().await.context("sending IP settings"),
+    // Just switched to the wired network, the display refuses IP settings ("API
+    // error") until its dongle is up, which can take longer than the pause above (with
+    // PoE+ it first has to start using the dongle on its power port): sent again until
+    // it takes them. The app sends them once.
+    let deadline = tokio::time::Instant::now() + IP_SETTINGS_PATIENCE;
+    let mut told = false;
+    loop {
+        let sent = match address {
+            Some(ip) => s.set_static_ip(ip).await,
+            None => s.set_dhcp().await,
+        };
+        let not_ready = matches!(
+            sent.as_ref().err().and_then(|e| e.downcast_ref::<proto::ProtoError>()),
+            Some(proto::ProtoError::Status { status: proto::STATUS_API_ERROR, .. })
+        );
+        if !not_ready || tokio::time::Instant::now() >= deadline {
+            let what = match address {
+                Some(ip) => format!("sending the fixed address {ip}"),
+                None => "sending IP settings".to_string(),
+            };
+            return match (not_ready, plan) {
+                (true, NetworkPlan::Wired { poe }) => sent.with_context(|| {
+                    format!(
+                        "{what}: its wired network didn't come up within {} s. Check that the \
+                         Ethernet cable is plugged in and its other end is live{}",
+                        IP_SETTINGS_PATIENCE.as_secs(),
+                        if *poe {
+                            " (a PoE+ switch or injector), and the dongle is on the display's \
+                             power USB port"
+                        } else {
+                            ", and the dongle is on the display's data USB port"
+                        }
+                    )
+                }),
+                _ => sent.context(what),
+            };
+        }
+        if !told {
+            crate::say!("   The display isn't ready for the IP settings yet, retrying...");
+            told = true;
+        }
+        tokio::time::sleep(IP_SETTINGS_RETRY).await;
     }
 }
+
+/// How long the IP settings are sent again while the display isn't ready for them
+pub const IP_SETTINGS_PATIENCE: Duration = Duration::from_secs(30);
+const IP_SETTINGS_RETRY: Duration = Duration::from_secs(2);
 
 /// Poll until the display reports a usable address (DHCP can take a while).
 pub async fn wait_for_address<L: Link>(
@@ -318,6 +392,8 @@ pub(crate) mod fake {
         pub fragment_cert_list: bool,
         /// Refuse the wired network type (no working dongle)
         pub refuse_wired: bool,
+        /// Refuse this many IP settings with "API error" (wired network still starting)
+        pub ip_not_ready: usize,
         assembling: Vec<u8>,
         outbox: VecDeque<Vec<u8>>,
     }
@@ -340,6 +416,7 @@ pub(crate) mod fake {
                 silent: false,
                 fragment_cert_list: false,
                 refuse_wired: false,
+                ip_not_ready: 0,
                 assembling: Vec::new(),
                 outbox: VecDeque::new(),
             }
@@ -459,6 +536,10 @@ pub(crate) mod fake {
                     d.extend_from_slice(&ip);
                     d.extend_from_slice(&[192, 168, 1, 1, 192, 168, 1, 1]);
                     self.reply(command, 0, &d)
+                }
+                cmd::NETWORK_ADDRESS if self.ip_not_ready > 0 => {
+                    self.ip_not_ready -= 1;
+                    self.reply(command, proto::STATUS_API_ERROR, &[])
                 }
                 cmd::NETWORK_ADDRESS => {
                     self.ip_config = Some(data);
@@ -634,6 +715,41 @@ mod tests {
             let d = s.into_link();
             assert!(d.ip_config.is_none(), "no IP settings after the refusal");
         }
+    }
+
+    /// Seen with PoE+: the wired network is accepted, then the IP settings refused for
+    /// a moment ("API error") while the display brings its dongle up
+    #[tokio::test(start_paused = true)]
+    async fn ip_settings_are_sent_again_until_the_wired_network_is_up() {
+        let mut d = FakeDisplay::new("123456");
+        d.poe_supported = true;
+        d.ip_not_ready = 3;
+        let mut s = session(d);
+        s.authorize("123456").await.unwrap();
+        configure_network(&mut s, &NetworkPlan::Wired { poe: true }, None, Duration::ZERO)
+            .await
+            .unwrap();
+        let d = s.into_link();
+        assert_eq!(d.ip_config, Some(proto::dhcp_config_data()));
+        let sent = d.received.iter().filter(|(c, _)| *c == cmd::NETWORK_ADDRESS).count();
+        assert_eq!(sent, 4);
+    }
+
+    /// Never ready: it gives up, saying what to check
+    #[tokio::test(start_paused = true)]
+    async fn ip_settings_refused_for_good_name_the_cable() {
+        let mut d = FakeDisplay::new("123456");
+        d.poe_supported = true;
+        d.ip_not_ready = usize::MAX;
+        let mut s = session(d);
+        s.authorize("123456").await.unwrap();
+        let err = configure_network(&mut s, &NetworkPlan::Wired { poe: true }, None, Duration::ZERO)
+            .await
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("wired network didn't come up"), "{msg}");
+        assert!(msg.contains("PoE+ switch"), "{msg}");
+        assert!(s.into_link().ip_config.is_none());
     }
 
     #[tokio::test]

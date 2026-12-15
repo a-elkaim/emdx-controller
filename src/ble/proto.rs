@@ -96,6 +96,9 @@ impl std::error::Error for ProtoError {}
 
 pub type Result<T> = std::result::Result<T, ProtoError>;
 
+/// The status a display answers IP settings with while its wired network is starting
+pub const STATUS_API_ERROR: u8 = 39;
+
 pub fn status_name(status: u8) -> &'static str {
     match status {
         0 => "success",

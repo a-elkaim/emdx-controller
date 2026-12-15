@@ -1695,6 +1695,14 @@ mod ble {
         // The setup flow holds non-Send callbacks across awaits: give it its
         // own thread and runtime
         std::thread::spawn(move || {
+            // One setup at a time: two would fight over the Bluetooth adapter (and a
+            // display), and the second would fail in confusing ways
+            static RUNNING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let Ok(_running) = RUNNING.try_lock() else {
+                let _ = tx.send(json!({ "error": "another setup is already running: wait \
+                    for it to finish (or fail) first" }));
+                return;
+            };
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build();

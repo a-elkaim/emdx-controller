@@ -1019,7 +1019,7 @@ fn tls_config() -> Arc<ClientConfig> {
 }
 
 /// Hex dump of bytes for log lines, rendered only when a trace line is recorded.
-struct Hex<'a>(&'a [u8]);
+pub(crate) struct Hex<'a>(pub(crate) &'a [u8]);
 
 impl fmt::Display for Hex<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
