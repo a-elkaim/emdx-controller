@@ -1,6 +1,6 @@
 [package]
 name = "emdx-controller"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 description = "Unofficial controller for EMDX e-paper displays: Bluetooth setup, images and settings, from a CLI or an embedded web UI."
 license = "ISC"
