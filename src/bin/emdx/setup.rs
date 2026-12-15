@@ -81,6 +81,7 @@ pub(crate) struct Network;
 
 impl Probe for Network {
     async fn scan(&mut self) -> Result<Vec<Discovered>> {
+        let _waiting = emdx_controller::log::wait_spinner(Some(Duration::from_secs(4)));
         discovery::discover(Duration::from_secs(4), |_| {}).await
     }
 

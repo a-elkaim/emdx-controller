@@ -144,8 +144,10 @@ pub async fn network_phase<L: Link>(
     }
     configure_network(ble, &plan.network, plan.address.as_ref(), timing.poe_pause).await?;
     progress("⏳ Waiting for the display to join the network...");
-    let addr = wait_for_address(ble, timing.address_timeout, timing.address_poll)
-        .await
+    let waiting = crate::log::wait_spinner(Some(timing.address_timeout));
+    let addr = wait_for_address(ble, timing.address_timeout, timing.address_poll).await;
+    drop(waiting);
+    let addr = addr
         .map_err(|e| anyhow::anyhow!("{e:#} ({})", plan.network.hint()))?;
     if let Some(ip) = &plan.address {
         if addr.ip != ip.ip {

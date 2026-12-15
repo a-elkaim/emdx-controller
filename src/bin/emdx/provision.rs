@@ -110,6 +110,7 @@ fn describe(f: &Found) -> String {
 
 async fn scan(seconds: u64) -> Result<Vec<Found>> {
     println!("🔍 Scanning Bluetooth for EMDX displays ({seconds}s)...");
+    let _waiting = emdx_controller::log::wait_spinner(Some(Duration::from_secs(seconds)));
     bluez::scan(Duration::from_secs(seconds)).await
 }
 

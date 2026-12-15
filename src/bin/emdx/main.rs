@@ -1075,8 +1075,12 @@ async fn content_player(device: &Target, source: Option<PlayerSource>) -> Result
 
 async fn discover(timeout: u64) -> Result<()> {
     println!("🔍 Searching for EMDX displays...");
-    let displays =
-        discovery::discover(Duration::from_secs(timeout), |msg| println!("   {msg}")).await?;
+    let waiting = emdx_controller::log::wait_spinner(Some(Duration::from_secs(timeout)));
+    let displays = discovery::discover(Duration::from_secs(timeout), |msg| {
+        emdx_controller::say!("   {msg}")
+    })
+    .await?;
+    drop(waiting);
     if displays.is_empty() {
         println!("❌ No displays found — sleeping displays do not respond, wake them first");
         return Ok(());

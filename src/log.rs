@@ -28,7 +28,7 @@ use std::{
     io::{self, IsTerminal, Write},
     path::PathBuf,
     sync::{
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         Mutex,
     },
 };
@@ -159,10 +159,16 @@ pub fn init(opts: Options) -> Result<()> {
         "{},{PROGRESS_TARGET}={progress}",
         base_directives(console_level(&opts))
     ));
+    // The animation of waits, on an interactive terminal only (never in the
+    // long-running server, where requests overlap)
+    SPINNER_ON.store(
+        !opts.quiet && !opts.console_banner && io::stderr().is_terminal(),
+        Ordering::Relaxed,
+    );
     let console = fmt::layer()
         .event_format(EmdxFormat)
         .with_ansi(io::stderr().is_terminal())
-        .with_writer(io::stderr)
+        .with_writer(|| ConsoleWriter)
         .with_filter(console_filter);
 
     let file = match &opts.file {
@@ -179,6 +185,129 @@ pub fn init(opts: Options) -> Result<()> {
         eprintln!("{}", banner());
     }
     Ok(())
+}
+
+// ─── Waiting animation ───────────────────────────────────────────────────────
+
+/// Whether [`wait_spinner`] animates (set by [`init`])
+static SPINNER_ON: AtomicBool = AtomicBool::new(false);
+/// The wait being shown, if any
+static SPINNER: Mutex<Option<Spinning>> = Mutex::new(None);
+/// Whether a spinner frame is on screen now (it must be erased before other output)
+static SPINNER_DRAWN: AtomicBool = AtomicBool::new(false);
+static SPINNER_IDS: AtomicU32 = AtomicU32::new(1);
+
+struct Spinning {
+    id: u32,
+    since: std::time::Instant,
+    expected: Option<std::time::Duration>,
+}
+
+/// Shows that a wait is normal: an animated line under the last progress line, a
+/// progress bar (`████░░░░ 3/8 s`) when `expected` is known, else a spinner (`⠹ 3 s`), until the returned guard is dropped.
+/// Progress and log lines printed meanwhile appear above it. Only on an
+/// interactive terminal, without `--quiet`, and not in `emdx serve`.
+#[must_use = "the animation stops when the guard is dropped"]
+pub fn wait_spinner(expected: Option<std::time::Duration>) -> SpinnerGuard {
+    if !SPINNER_ON.load(Ordering::Relaxed) {
+        return SpinnerGuard(0);
+    }
+    let id = SPINNER_IDS.fetch_add(1, Ordering::Relaxed);
+    *SPINNER.lock().unwrap_or_else(|e| e.into_inner()) = Some(Spinning {
+        id,
+        since: std::time::Instant::now(),
+        expected,
+    });
+    static TICKER: std::sync::Once = std::sync::Once::new();
+    TICKER.call_once(|| {
+        std::thread::spawn(|| {
+            const FRAMES: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+            let mut frame = 0;
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                let spinning = SPINNER.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(s) = spinning.as_ref() else { continue };
+                let line = wait_line(s.since.elapsed(), s.expected, FRAMES[frame]);
+                frame = (frame + 1) % FRAMES.len();
+                let mut err = io::stderr().lock();
+                let _ = write!(err, "\r\x1b[2K\x1b[2m{line}\x1b[0m");
+                let _ = err.flush();
+                SPINNER_DRAWN.store(true, Ordering::Relaxed);
+            }
+        });
+    });
+    SpinnerGuard(id)
+}
+
+/// The animated line: a progress bar when the wait has a known length, a spinner
+/// otherwise. Past the expected length (it is often a limit), the bar stays full.
+fn wait_line(
+    elapsed: std::time::Duration,
+    expected: Option<std::time::Duration>,
+    frame: char,
+) -> String {
+    const WIDTH: usize = 24;
+    let secs = elapsed.as_secs();
+    match expected.filter(|e| !e.is_zero()) {
+        Some(e) => {
+            let done = (elapsed.as_secs_f64() / e.as_secs_f64()).min(1.0);
+            let filled = (done * WIDTH as f64).round() as usize;
+            format!(
+                "   {}{} {secs}/{} s",
+                "█".repeat(filled),
+                "░".repeat(WIDTH - filled),
+                e.as_secs()
+            )
+        }
+        None => format!("   {frame} {secs} s"),
+    }
+}
+
+/// Stops its [`wait_spinner`] animation and erases it when dropped
+pub struct SpinnerGuard(u32);
+
+impl Drop for SpinnerGuard {
+    fn drop(&mut self) {
+        if self.0 == 0 {
+            return;
+        }
+        let mut spinning = SPINNER.lock().unwrap_or_else(|e| e.into_inner());
+        if spinning.as_ref().is_some_and(|s| s.id == self.0) {
+            *spinning = None;
+            erase_spinner();
+        }
+    }
+}
+
+/// Erase the spinner's line, if one is drawn, so other output starts on a clean line
+pub fn erase_spinner() {
+    if SPINNER_DRAWN.swap(false, Ordering::Relaxed) {
+        let mut err = io::stderr().lock();
+        let _ = write!(err, "\r\x1b[2K");
+        let _ = err.flush();
+    }
+}
+
+/// stderr, with the spinner erased before each line (it is redrawn below it)
+struct ConsoleWriter;
+
+impl Write for ConsoleWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        // Under the lock: the ticker can't draw in the middle of this line
+        let _spinning = SPINNER.lock().unwrap_or_else(|e| e.into_inner());
+        erase_spinner();
+        io::stderr().lock().write(buf)
+    }
+
+    fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
+        let _spinning = SPINNER.lock().unwrap_or_else(|e| e.into_inner());
+        erase_spinner();
+        io::stderr().lock().write_all(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        io::stderr().flush()
+    }
 }
 
 /// The file layer: append, no colour, everything (progress + diagnostics) at debug
@@ -333,6 +462,17 @@ mod tests {
         let tid = format!("{:>5}", thread_id());
         assert!(lines[0].ends_with(&format!(" {pid} {tid} I emdx: Connecting...")));
         assert!(lines[1].ends_with(&format!(" {pid} {tid} D mdc: failed command=11")));
+    }
+
+    #[test]
+    fn a_known_wait_is_a_bar_an_open_one_a_spinner() {
+        use std::time::Duration;
+        let bar = wait_line(Duration::from_secs(2), Some(Duration::from_secs(8)), '⠋');
+        assert_eq!(bar, format!("   {}{} 2/8 s", "█".repeat(6), "░".repeat(18)));
+        // Past its length (a limit, often): full, still counting
+        let over = wait_line(Duration::from_secs(10), Some(Duration::from_secs(8)), '⠋');
+        assert_eq!(over, format!("   {} 10/8 s", "█".repeat(24)));
+        assert_eq!(wait_line(Duration::from_secs(3), None, '⠹'), "   ⠹ 3 s");
     }
 
     #[test]

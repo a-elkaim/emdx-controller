@@ -279,6 +279,7 @@ impl BluezLink {
             // a display that had been set up before).
             if !device.is_paired().await.unwrap_or(false) {
                 crate::say!("⏳ Waiting for the display to start Bluetooth pairing...");
+                let waiting = crate::log::wait_spinner(Some(PASSIVE_BOND_WAIT));
                 let deadline = tokio::time::Instant::now() + PASSIVE_BOND_WAIT;
                 while tokio::time::Instant::now() < deadline
                     && !device.is_paired().await.unwrap_or(false)
@@ -286,6 +287,7 @@ impl BluezLink {
                 {
                     tokio::time::sleep(Duration::from_millis(250)).await;
                 }
+                drop(waiting);
                 if device.is_paired().await.unwrap_or(false) {
                     crate::say!("🤝 Paired (started by the display)");
                     tokio::time::sleep(Duration::from_secs(1)).await;

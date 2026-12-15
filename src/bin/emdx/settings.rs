@@ -134,9 +134,11 @@ async fn no_mac(t: &Target, first: &str) -> anyhow::Error {
         label(t)
     );
     emdx_controller::say!("🔍 {what}. Looking for displays on the network...");
+    let waiting = emdx_controller::log::wait_spinner(Some(Duration::from_secs(3)));
     let found = emdx_controller::discovery::discover(Duration::from_secs(3), |_| {})
         .await
         .unwrap_or_default();
+    drop(waiting);
     let name = t.name.as_deref().unwrap_or("<name>");
     if found.is_empty() {
         return anyhow::anyhow!(
@@ -194,9 +196,11 @@ async fn learn_mac(t: &mut Target) {
 async fn find_moved(device: &Target) -> Option<String> {
     let name = device.name.as_deref()?;
     emdx_controller::say!("🔍 Looking for {name} on the network by its MAC...");
+    let waiting = emdx_controller::log::wait_spinner(Some(Duration::from_secs(3)));
     let found = emdx_controller::discovery::discover(Duration::from_secs(3), |_| {})
         .await
         .ok()?;
+    drop(waiting);
     let path = crate::config::default_path().ok()?;
     // Read and written in one go: a change saved meanwhile (from another request) is
     // kept
@@ -566,7 +570,10 @@ pub(crate) async fn forget_on_display(
 
     // 2. Only once it is on screen
     emdx_controller::say!("⏳ Waiting for the display to show the notice...");
-    wait_for_notice(device, check, NoticeTiming::default()).await?;
+    let waiting = emdx_controller::log::wait_spinner(None);
+    let shown = wait_for_notice(device, check, NoticeTiming::default()).await;
+    drop(waiting);
+    shown?;
 
     // 3. The reset
     emdx_controller::say!("🏭 Factory reset...");
