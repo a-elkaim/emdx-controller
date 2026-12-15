@@ -735,13 +735,20 @@ pub(crate) async fn sleep_after_update(device: &Target, value: Option<&str>) -> 
         Some(v) => bail!("invalid value {v:?} (on or off)"),
     };
     let mut s = connect(device).await?;
-    if let Some(on) = wanted {
-        s.set_immediate_sleep(on).await?;
-    }
-    let on = s.immediate_sleep().await?;
+    // Set: say what the display acknowledged. Read right after the change, it can
+    // still report the old value for a few seconds.
+    let (on, sent) = match wanted {
+        Some(on) => (on, s.set_immediate_sleep(on).await.map(drop)),
+        None => match s.immediate_sleep().await {
+            Ok(on) => (on, Ok(())),
+            Err(e) => (false, Err(e)),
+        },
+    };
     s.close().await;
+    sent?;
     println!(
-        "Sleep right after a content update: {}",
+        "{}Sleep right after a content update: {}",
+        if wanted.is_some() { "✅ " } else { "" },
         if on {
             "on (sleeps as soon as new content is shown)"
         } else {
@@ -758,9 +765,15 @@ pub(crate) async fn sleep_time(device: &Target, value: Option<&str>) -> Result<(
         if t == SleepTime::Off {
             ensure_plugged_in(&mut s).await?;
         }
-        s.set_sleep_time(t).await?;
+        let sent = s.set_sleep_time(t).await;
+        s.close().await;
+        sent?;
+        println!("✅ Sleep time: {t}");
+        return Ok(());
     }
-    println!("Sleep time: {}", s.sleep_time().await?);
+    let t = s.sleep_time().await;
+    s.close().await;
+    println!("Sleep time: {}", t?);
     Ok(())
 }
 
@@ -802,11 +815,18 @@ pub(crate) async fn daily_refresh(device: &Target, value: Option<&str>) -> Resul
             println!("✅ Refreshing the screen now");
             return Ok(());
         }
-        Some(at) => s.set_daily_refresh(at).await?,
+        Some(Some((h, m))) => {
+            let sent = s.set_daily_refresh(Some((h, m))).await;
+            s.close().await;
+            sent?;
+            println!("✅ Screen protection time: every day at {h:02}:{m:02}");
+            return Ok(());
+        }
         None => {}
     }
-    let r = s.daily_refresh().await?;
-    println!("Screen protection time: {}", describe_refresh(&r));
+    let r = s.daily_refresh().await;
+    s.close().await;
+    println!("Screen protection time: {}", describe_refresh(&r?));
     Ok(())
 }
 
@@ -818,16 +838,24 @@ pub(crate) async fn network_standby(device: &Target, value: Option<&str>) -> Res
         Some(v) => bail!("invalid value {v:?} (on or off)"),
     };
     let mut s = connect(device).await?;
-    if let Some(on) = wanted {
-        s.set_network_standby(on).await?;
-    }
-    let state = s
-        .network_standby()
-        .await
-        .context("the display didn't report its network standby state")?;
-    println!("Network standby: {}", if state { "on" } else { "off" });
+    // Set: say what the display acknowledged. Read right after the change, it can
+    // still report the old value for a few seconds.
+    let state = match wanted {
+        Some(on) => s.set_network_standby(on).await.map(|()| on).map_err(Into::into),
+        None => s
+            .network_standby()
+            .await
+            .context("the display didn't report its network standby state"),
+    };
+    s.close().await;
+    let state = state?;
+    println!(
+        "{}Network standby: {}",
+        if wanted.is_some() { "✅ " } else { "" },
+        if state { "on" } else { "off" }
+    );
     if !state {
-        println!("   Asleep, the display can only be woken with its button or Wake-on-LAN.");
+        println!("   Asleep, only its power button wakes it (Wake-on-LAN can't).");
     }
     Ok(())
 }
@@ -989,21 +1017,25 @@ impl SleepMode {
 
     /// Set the two settings behind it. Picking a sleep mode on a display that never
     /// sleeps also sets [`DEFAULT_SLEEP_TIME`]; otherwise its sleep time is kept.
-    pub(crate) async fn apply(self, s: &mut Session) -> Result<()> {
+    /// Returns the sleep time it leaves.
+    pub(crate) async fn apply(self, s: &mut Session) -> Result<SleepTime> {
         match self {
             Self::Off => {
                 ensure_plugged_in(s).await?;
                 s.set_sleep_time(SleepTime::Off).await?;
                 s.set_network_standby(true).await?;
+                Ok(SleepTime::Off)
             }
             Self::Sleep | Self::DeepSleep => {
-                if s.sleep_time().await? == SleepTime::Off {
-                    s.set_sleep_time(DEFAULT_SLEEP_TIME).await?;
+                let mut sleep_time = s.sleep_time().await?;
+                if sleep_time == SleepTime::Off {
+                    sleep_time = DEFAULT_SLEEP_TIME;
+                    s.set_sleep_time(sleep_time).await?;
                 }
                 s.set_network_standby(self == Self::Sleep).await?;
+                Ok(sleep_time)
             }
         }
-        Ok(())
     }
 
     /// Read it back from the display
@@ -1020,13 +1052,22 @@ impl SleepMode {
 pub(crate) async fn sleep_mode(device: &Target, value: Option<&str>) -> Result<()> {
     let wanted = value.map(SleepMode::parse).transpose()?;
     let mut s = connect(device).await?;
-    if let Some(mode) = wanted {
-        mode.apply(&mut s).await?;
-    }
-    let mode = SleepMode::read(&mut s).await?;
-    let sleep_time = s.sleep_time().await.ok();
+    // Set: say what the display acknowledged. Read right after the change, it can
+    // still report the old value for a few seconds.
+    let state = match wanted {
+        Some(mode) => mode.apply(&mut s).await.map(|t| (mode, Some(t))),
+        None => match SleepMode::read(&mut s).await {
+            Ok(mode) => Ok((mode, s.sleep_time().await.ok())),
+            Err(e) => Err(e),
+        },
+    };
     s.close().await;
-    println!("Sleep mode: {}", mode.label());
+    let (mode, sleep_time) = state?;
+    println!(
+        "{}Sleep mode: {}",
+        if wanted.is_some() { "✅ " } else { "" },
+        mode.label()
+    );
     if mode != SleepMode::Off {
         if let Some(t) = sleep_time {
             println!("   Sleeps {t} after new content (`emdx sleep-time` changes it).");

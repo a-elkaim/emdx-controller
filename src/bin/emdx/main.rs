@@ -1054,12 +1054,22 @@ pub(crate) fn sleep_message(standby: Option<bool>) -> &'static str {
 async fn content_player(device: &Target, source: Option<PlayerSource>) -> Result<()> {
     use emdx_controller::mdc::content_player::name;
     let mut s = settings::connect(device).await?;
-    if let Some(source) = source {
-        s.set_content_player(source.value()).await?;
-    }
-    let current = s.content_player().await?;
+    // Set: say what the display acknowledged. Read right after the change, it can
+    // still report the old value for a few seconds.
+    let current = match source {
+        Some(source) => s
+            .set_content_player(source.value())
+            .await
+            .map(|()| source.value()),
+        None => s.content_player().await,
+    };
+    s.close().await;
+    let current = current?;
     let shown = name(current).map_or_else(|| format!("unknown ({current})"), str::to_string);
-    println!("Content player: {shown}");
+    println!(
+        "{}Content player: {shown}",
+        if source.is_some() { "✅ " } else { "" }
+    );
     Ok(())
 }
 
