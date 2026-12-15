@@ -1,6 +1,8 @@
 //! Wake-on-LAN.
 
 use anyhow::{bail, Context, Result};
+use std::time::Duration;
+
 use tokio::net::UdpSocket;
 
 /// Parse `aa:bb:cc:dd:ee:ff` (or `-` separated) into bytes.
@@ -29,9 +31,66 @@ pub fn magic_packet(mac: [u8; 6]) -> Vec<u8> {
     packet
 }
 
-/// Broadcast a magic packet on UDP port 9.
-pub async fn wake(mac: &str) -> Result<()> {
-    wake_to(mac, "255.255.255.255:9").await
+/// Wake a display with the standard magic packet (UDP 9), as the ePaper app does for a
+/// display without low power Wi-Fi, which is all of those seen so far. Sent three
+/// times, since a missed packet leaves the display asleep:
+///
+/// - broadcast on every network of this computer (one broadcast to 255.255.255.255
+///   leaves through one network only);
+/// - to the display's address `host`, like the app.
+///
+/// Nothing answers a magic packet: whether the display woke up shows when it answers.
+/// (The app's other wake, a key sent to the low power Wi-Fi chip's own address, is only
+/// for displays that report that chip.)
+pub async fn wake(mac: &str, host: Option<&str>) -> Result<()> {
+    let packet = magic_packet(parse_mac(mac)?);
+    let mut targets = vec!["255.255.255.255:9".to_string()];
+    targets.extend(broadcast_addresses().into_iter().map(|a| format!("{a}:9")));
+    if let Some(host) = host {
+        targets.push(format!("{host}:9"));
+    }
+    targets.dedup();
+    let socket = UdpSocket::bind("0.0.0.0:0").await?;
+    socket.set_broadcast(true)?;
+    let mut sent = 0;
+    let mut last_error = None;
+    for round in 0..3 {
+        if round > 0 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        for target in &targets {
+            match socket.send_to(&packet, target.as_str()).await {
+                Ok(_) => sent += 1,
+                Err(e) => last_error = Some(format!("{target}: {e}")),
+            }
+        }
+    }
+    if sent == 0 {
+        bail!(
+            "sending the Wake-on-LAN packet failed ({})",
+            last_error.unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
+/// The broadcast address of each IPv4 network this computer is on
+fn broadcast_addresses() -> Vec<std::net::Ipv4Addr> {
+    let mut out: Vec<_> = if_addrs::get_if_addrs()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|i| !i.is_loopback())
+        .filter_map(|i| match i.addr {
+            if_addrs::IfAddr::V4(v4) => v4.broadcast.or_else(|| {
+                let mask = u32::from(v4.netmask);
+                (mask != u32::MAX).then(|| (u32::from(v4.ip) | !mask).into())
+            }),
+            _ => None,
+        })
+        .collect();
+    out.sort();
+    out.dedup();
+    out
 }
 
 pub async fn wake_to(mac: &str, target: &str) -> Result<()> {

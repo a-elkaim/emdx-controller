@@ -59,7 +59,7 @@ pub(crate) trait Probe {
     async fn mac_of(&mut self, host: &str) -> Option<String>;
     /// Send a Wake-on-LAN packet.
     async fn wake(&mut self, mac: &str) -> Result<()> {
-        wol::wake(mac).await
+        wol::wake(mac, None).await
     }
     /// After waking: the pause between connection attempts, and how long to keep trying
     fn wake_timing(&self) -> (Duration, Duration) {

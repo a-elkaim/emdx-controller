@@ -90,8 +90,9 @@ pub(crate) async fn reach(device: &Target) -> Result<Target> {
         return Err(no_mac(&t, &first).await);
     };
     emdx_controller::say!("💤 No answer at {} ({first}); waking it with Wake-on-LAN...", t.host);
-    wol::wake(&mac).await?;
+    let _waiting = emdx_controller::log::wait_spinner(Some(WAKE_PATIENCE));
     let deadline = tokio::time::Instant::now() + WAKE_PATIENCE;
+    wol::wake(&mac, Some(&t.host)).await?;
     let mut tries = 0;
     loop {
         tokio::time::sleep(WAKE_POLL).await;
@@ -521,7 +522,7 @@ pub(crate) async fn forget_on_display(
     // Awake, so it draws the notice (asleep with network standby on, it still answers)
     if let Some(mac) = &device.mac {
         emdx_controller::say!("⏰ Waking {} (Wake-on-LAN)...", label(device));
-        wol::wake(mac).await?;
+        wol::wake(mac, Some(&device.host)).await?;
         tokio::time::sleep(WAKE_BEFORE_RESET).await;
     }
     let mut s = connect(device).await?;

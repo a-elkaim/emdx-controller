@@ -590,8 +590,18 @@ async fn run(cli: Cli) -> Result<()> {
                 }
                 Command::Wake { mac, all: false } => {
                     let mac = config::resolve_mac(display, mac, &saved)?;
+                    // The saved display with this MAC also gets the app's wake-up key
+                    let host = saved
+                        .targets()
+                        .into_iter()
+                        .find(|t| {
+                            t.mac.as_deref().is_some_and(|m| {
+                                discovery::normalize_mac(m) == discovery::normalize_mac(&mac)
+                            })
+                        })
+                        .map(|t| t.host);
                     emdx_controller::say!("🔄 Sending Wake-on-LAN to {mac}...");
-                    wol::wake(&mac).await?;
+                    wol::wake(&mac, host.as_deref()).await?;
                     emdx_controller::say!("✅ Magic packet sent");
                     Ok(())
                 }
@@ -987,7 +997,7 @@ async fn wake(device: &Target) -> Result<Vec<String>> {
         let name = device.name.as_deref().unwrap_or("<name>");
         bail!("no MAC address saved (add one with `emdx add {name} --manual`)");
     };
-    wol::wake(mac).await?;
+    wol::wake(mac, Some(&device.host)).await?;
     Ok(vec![format!("✅ Wake-on-LAN sent to {mac}")])
 }
 

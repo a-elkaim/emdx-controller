@@ -1138,7 +1138,7 @@ async fn wake(State(app): State<App>, Path(name): Path<String>) -> ApiResult {
     let mac = t
         .mac
         .ok_or_else(|| ApiError::bad_request("no MAC address saved for this display"))?;
-    wol::wake(&mac).await?;
+    wol::wake(&mac, Some(&t.host)).await?;
     ok(format!("Wake-on-LAN sent to {mac}"))
 }
 
