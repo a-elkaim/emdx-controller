@@ -153,6 +153,24 @@ impl WifiCache {
     }
 }
 
+/// Tell open pages when the saved displays change outside this server (`emdx
+/// displays add/rename/remove`, setup from the command line…): the settings file is
+/// checked every 2 seconds.
+fn watch_saved_displays(app: App) {
+    tokio::spawn(async move {
+        let read = |path: &FsPath| std::fs::read(path).ok();
+        let mut last = read(&app.config_path);
+        loop {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let now = read(&app.config_path);
+            if now != last {
+                last = now;
+                let _ = app.events.send(json!({ "type": "displays" }));
+            }
+        }
+    });
+}
+
 /// Keep the Wi-Fi list fresh: a scan at start, then every `every`. When this
 /// computer may not scan at all (e.g. not root on Linux), only every 10 minutes.
 fn scan_wifi_in_background(app: App, every: Duration) {
@@ -412,6 +430,7 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
         receiver.port
     );
     drain_uploads(receiver, app.clone());
+    watch_saved_displays(app.clone());
     scan_wifi_in_background(app.clone(), Duration::from_secs(args.wifi_scan_every));
     let addr: SocketAddr = format!("{}:{}", args.bind, args.port)
         .parse()
