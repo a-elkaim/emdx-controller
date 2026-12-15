@@ -73,6 +73,9 @@ struct App {
     portraits: Arc<Mutex<HashMap<String, bool>>>,
     /// Tells open pages (`GET /api/events`) when a thumbnail arrives
     events: tokio::sync::broadcast::Sender<Value>,
+    /// The image last sent to each display (a small JPEG), from this server or from
+    /// the command line, shown until the display's own thumbnail of it arrives
+    sent: Arc<Mutex<HashMap<String, SentPreview>>>,
     /// The latest Wi-Fi networks around this computer, scanned in the background
     wifi: Arc<WifiCache>,
     /// Names of displays just removed: requests still running for one of them
@@ -265,6 +268,11 @@ impl App {
         if let Some(p) = portraits.remove(from) {
             portraits.insert(to.to_string(), p);
         }
+        drop(portraits);
+        let mut sent = self.sent.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(preview) = sent.remove(from) {
+            sent.insert(to.to_string(), preview);
+        }
     }
 
     /// A removed display's learned state goes too: a new one saved later under the
@@ -275,6 +283,10 @@ impl App {
             .unwrap_or_else(|e| e.into_inner())
             .remove(name);
         self.portraits
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(name);
+        self.sent
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(name);
@@ -414,6 +426,7 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
         serials: Arc::default(),
         portraits: Arc::default(),
         events: tokio::sync::broadcast::channel(16).0,
+        sent: Arc::default(),
         wifi: Arc::default(),
         removed: tokio::sync::broadcast::channel(16).0,
     };
@@ -449,8 +462,125 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
         "🌐 emdx web UI on http://{addr} (displays: {})",
         app.config_path.display()
     );
-    axum::serve(listener, router(app)).await?;
+    // Where the command line finds this server, to show what it sends (see
+    // `crate::tell_serve`); gone when the server stops
+    let url_file = serve_url_file(&app.config_path);
+    let local = match addr.ip() {
+        ip if ip.is_unspecified() => "127.0.0.1".to_string(),
+        ip => ip.to_string(),
+    };
+    let our_url = format!("http://{local}:{}\n", addr.port());
+    if let Err(e) = std::fs::write(&url_file, &our_url) {
+        tracing::debug!("couldn't write {}: {e}", url_file.display());
+    }
+    // Removed only if it is still ours (another `emdx serve` may have started since)
+    let forget_url = {
+        let (url_file, our_url) = (url_file.clone(), our_url.clone());
+        move || {
+            if std::fs::read_to_string(&url_file).is_ok_and(|u| u == our_url) {
+                let _ = std::fs::remove_file(&url_file);
+            }
+        }
+    };
+    let on_signal = forget_url.clone();
+    let served = axum::serve(listener, router(app))
+        .with_graceful_shutdown(async move {
+            stop_signal().await;
+            on_signal();
+            // An open page keeps its event stream (`/api/events`) open for good, and a
+            // graceful shutdown would wait for it forever: give requests a moment, then go
+            tokio::spawn(async {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                std::process::exit(0);
+            });
+        })
+        .await;
+    forget_url();
+    served?;
     Ok(())
+}
+
+/// Ctrl+C, or the terminal closing (SIGHUP), or a service stop (SIGTERM)
+async fn stop_signal() {
+    use tokio::signal::unix::{signal, SignalKind};
+    let wait = |kind| async move {
+        match signal(kind) {
+            Ok(mut s) => {
+                s.recv().await;
+            }
+            Err(_) => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = wait(SignalKind::terminate()) => {}
+        _ = wait(SignalKind::hangup()) => {}
+    }
+}
+
+/// The image last sent to a display: a number counting the sends, and a small JPEG
+type SentPreview = (u64, Vec<u8>);
+
+/// The file `emdx serve` leaves its address in while it runs (next to the settings)
+pub(crate) fn serve_url_file(config_path: &FsPath) -> PathBuf {
+    config_path.with_file_name("serve.url")
+}
+
+impl App {
+    /// Keep a small copy of the image just sent to `name`, and tell open pages: they
+    /// show it until the display's own thumbnail arrives
+    async fn record_sent(&self, name: &str, image: Vec<u8>) {
+        let preview = tokio::task::spawn_blocking(move || {
+            let img = emdx_controller::imaging::decode(&image)?.thumbnail(900, 900);
+            emdx_controller::imaging::encode_jpeg(&img, 80)
+        })
+        .await;
+        let Ok(Ok(preview)) = preview else { return };
+        let id = {
+            let mut sent = self.sent.lock().unwrap_or_else(|e| e.into_inner());
+            let id = sent.get(name).map_or(1, |(id, _)| id + 1);
+            sent.insert(name.to_string(), (id, preview));
+            id
+        };
+        let _ = self.events.send(json!({ "type": "sent", "display": name, "id": id }));
+    }
+}
+
+/// The command line sent an image to this display (`crate::tell_serve`)
+async fn sent_elsewhere(
+    State(app): State<App>,
+    Path(name): Path<String>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> ApiResult {
+    // An image type, which a browser only sends cross-site after asking (CORS
+    // preflight): another web page can't plant a preview here
+    let image = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|t| t.starts_with("image/"));
+    if !image {
+        return Err(ApiError::bad_request("send the image with an image/* content type"));
+    }
+    app.target(&name)?;
+    app.record_sent(&name, body.to_vec()).await;
+    ok("noted")
+}
+
+/// The preview of the image last sent to this display
+async fn sent_image(State(app): State<App>, Path(name): Path<String>) -> Response {
+    let sent = app.sent.lock().unwrap_or_else(|e| e.into_inner());
+    match sent.get(&name) {
+        Some((_, jpeg)) => (
+            [
+                (header::CONTENT_TYPE, "image/jpeg"),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            jpeg.clone(),
+        )
+            .into_response(),
+        None => ApiError::not_found("nothing sent yet").into_response(),
+    }
 }
 
 /// The display has to reach *us*, so the callback URL carries this machine's LAN address
@@ -525,6 +655,8 @@ fn router(app: App) -> Router {
             get(last_thumbnail).post(fetch_thumbnail),
         )
         .route("/api/displays/{name}/thumbnail/image", get(thumbnail_image))
+        .route("/api/displays/{name}/sent", post(sent_elsewhere))
+        .route("/api/displays/{name}/sent/image", get(sent_image))
         .route("/api/displays/{name}/reset", post(reset))
         .route("/api/displays/{name}/forget", post(forget))
         .route("/api/discover", get(discover))
@@ -1229,7 +1361,8 @@ async fn show_image(
     } else {
         jpeg
     };
-    crate::push_image(&t, jpeg, "jpg", None).await?;
+    crate::push_image(&t, jpeg.clone(), "jpg", None).await?;
+    app.record_sent(&name, jpeg).await;
     ok("Image sent; the display is refreshing")
 }
 
@@ -1515,7 +1648,8 @@ async fn identify(State(app): State<App>, Path(name): Path<String>) -> ApiResult
     let t = app.target(&name)?;
     let _g = app.lock(&t).await;
     let jpeg = crate::identification_image(&t, &name, None).await?;
-    crate::push_image(&t, jpeg, "jpg", None).await?;
+    crate::push_image(&t, jpeg.clone(), "jpg", None).await?;
+    app.record_sent(&name, jpeg).await;
     ok("Identification image sent")
 }
 
@@ -1966,7 +2100,9 @@ mod ble {
         say("🖼  Showing the identification image...");
         let shown = async {
             let jpeg = crate::identification_image(&target, &req.name, Some(network_row)).await?;
-            crate::push_image(&target, jpeg, "jpg", None).await
+            crate::push_image(&target, jpeg.clone(), "jpg", None).await?;
+            app.record_sent(&req.name, jpeg).await;
+            anyhow::Ok(())
         }
         .await;
         if let Err(e) = shown {
@@ -2385,6 +2521,66 @@ mod tests {
         (url, dir)
     }
 
+    /// An image sent from the command line is announced to open pages and served as a
+    /// small preview until the display's own thumbnail comes
+    #[tokio::test]
+    async fn an_image_sent_elsewhere_is_shown_at_once() {
+        let (url, _dir, app) = start_app().await;
+        let c = reqwest::Client::new();
+        c.post(format!("{url}/api/displays"))
+            .json(&json!({ "name": "lobby", "host": "192.0.2.1", "pin": "123456", "verify": false }))
+            .send()
+            .await
+            .unwrap();
+        let mut events = app.events.subscribe();
+        let big = image::RgbImage::from_pixel(2560, 1440, image::Rgb([200, 30, 30]));
+        let jpeg = emdx_controller::imaging::encode_jpeg_rgb(&big, 90).unwrap();
+        let r = c
+            .post(format!("{url}/api/displays/lobby/sent"))
+            .header("content-type", "text/plain")
+            .body(jpeg.clone())
+            .send()
+            .await
+            .unwrap();
+        // Not an image type: refused (a web page could send that without asking)
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        let r = c
+            .post(format!("{url}/api/displays/lobby/sent"))
+            .header("content-type", "image/jpeg")
+            .body(jpeg)
+            .send()
+            .await
+            .unwrap();
+        assert!(r.status().is_success());
+        let event = loop {
+            let e = events.recv().await.unwrap();
+            if e["type"] == "sent" {
+                break e;
+            }
+        };
+        assert_eq!((event["display"].as_str(), event["id"].as_u64()), (Some("lobby"), Some(1)));
+        let preview = c
+            .get(format!("{url}/api/displays/lobby/sent/image"))
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        // A small copy, not the full image
+        let (w, h) = emdx_controller::imaging::dimensions(&preview).unwrap();
+        assert!(w <= 900 && h <= 900, "{w}x{h}");
+        // Only for saved displays
+        let r = c
+            .post(format!("{url}/api/displays/nobody/sent"))
+            .header("content-type", "image/jpeg")
+            .body(vec![1, 2, 3])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    }
+
     /// Also hands back the server's state, to hold a display's lock in a test
     async fn start_app() -> (String, tempfile::TempDir, App) {
         let dir = tempfile::tempdir().unwrap();
@@ -2400,6 +2596,7 @@ mod tests {
             serials: Arc::default(),
             portraits: Arc::default(),
             events: tokio::sync::broadcast::channel(16).0,
+            sent: Arc::default(),
             wifi: Arc::default(),
             removed: tokio::sync::broadcast::channel(16).0,
         };

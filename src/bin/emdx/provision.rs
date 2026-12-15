@@ -605,7 +605,9 @@ pub(crate) async fn run(args: ProvisionArgs) -> Result<()> {
         println!("🖼  Showing the identification image...");
         let shown = async {
             let jpeg = crate::identification_image(&target, &title, Some((label, value))).await?;
-            crate::push_image(&target, jpeg, "jpg", None).await
+            crate::push_image(&target, jpeg.clone(), "jpg", None).await?;
+            crate::tell_serve(&target, jpeg).await;
+            anyhow::Ok(())
         }
         .await;
         if let Err(e) = shown {

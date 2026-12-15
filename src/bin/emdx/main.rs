@@ -694,7 +694,11 @@ async fn run(cli: Cli) -> Result<()> {
                             println!("💾 Saved {}", path.display());
                             Ok(())
                         }
-                        None => push_image(&device, jpeg, "jpg", None).await,
+                        None => {
+                            push_image(&device, jpeg.clone(), "jpg", None).await?;
+                            tell_serve(&device, jpeg).await;
+                            Ok(())
+                        }
                     }
                 }
                 Command::Orientation {
@@ -1264,8 +1268,56 @@ async fn show_image(
     }
     println!("Image: {} ({} bytes)", image.display(), bytes.len());
     println!("Display: {}", label(&device));
-    push_image(&device, bytes, &ext, local_ip).await?;
+    push_image(&device, bytes.clone(), &ext, local_ip).await?;
+    tell_serve(&device, bytes).await;
     Ok(())
+}
+
+/// Tell a running `emdx serve` what was just sent to a saved display, so its page
+/// shows it at once (the display's own thumbnail only comes once it has redrawn,
+/// which can take a minute or more). Only this computer is contacted, never the
+/// display; no server, or any failure, changes nothing.
+pub(crate) async fn tell_serve(device: &Target, image: Vec<u8>) {
+    let Some(name) = device.name.as_deref() else { return };
+    let Ok(config) = config::default_path() else { return };
+    let Ok(url) = std::fs::read_to_string(serve::serve_url_file(&config)) else {
+        return;
+    };
+    let url = format!(
+        "{}/api/displays/{}/sent",
+        url.trim().trim_end_matches('/'),
+        url_path_segment(name)
+    );
+    let kind = match ::image::guess_format(&image) {
+        Ok(::image::ImageFormat::Png) => "image/png",
+        _ => "image/jpeg",
+    };
+    let posted = async {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()?
+            .post(&url)
+            .header("content-type", kind)
+            .body(image)
+            .send()
+            .await?
+            .error_for_status()
+    }
+    .await;
+    match posted {
+        Ok(_) => tracing::debug!("told emdx serve at {url}"),
+        Err(e) => tracing::debug!("couldn't tell emdx serve ({url}): {e}"),
+    }
+}
+
+/// A display name in a URL path (names are `A-Z a-z 0-9 _ -`, but be safe)
+fn url_path_segment(name: &str) -> String {
+    name.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
 }
 
 /// `emdx slideshow`: read and convert the images, then send them

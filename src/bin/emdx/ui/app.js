@@ -1228,12 +1228,23 @@ const thumbShownImage = {};
  * orientation): darken it under a spinner until the display posts a new one.
  * `message` says what is happening.
  */
-function waitForNewThumb(name, message = "Waiting for the display to redraw and send a new thumbnail…") {
+function waitForNewThumb(name, message = "Waiting for the display to redraw and send a new thumbnail…", preview = null) {
   clearTimeout(thumbWaits[name]?.timer);
   thumbWaits[name] = {
-    old: thumbShown[name] ?? null,
+    // Already waiting (sent from here, then announced by the server): the same old one
+    old: thumbWaits[name]?.old ?? thumbShown[name] ?? null,
     message,
+    // The image just sent, when known: shown darkened until the real thumbnail comes
+    preview: preview ?? thumbWaits[name]?.preview ?? null,
     timer: setTimeout(() => {
+      // Showing the image that was sent: better than the outdated thumbnail, so it
+      // stays, and the display's own thumbnail still replaces it when it comes
+      const wait = thumbWaits[name];
+      if (wait?.preview) {
+        wait.message = "This is the image that was sent: the display hasn't sent its own thumbnail of it yet.";
+        if (state.selected === name) renderThumbWaiting(name);
+        return;
+      }
       delete thumbWaits[name];
       if (uploads[name]?.phase === "sent") setUpload(name, "stale");
       if (state.selected !== name) return;
@@ -1259,7 +1270,7 @@ function renderThumbWaiting(name) {
   const box = $("#thumb");
   if (!box) return;
   const message = esc(thumbWaits[name]?.message ?? "Waiting for a new thumbnail…");
-  const image = thumbShownImage[name];
+  const image = thumbWaits[name]?.preview ?? thumbShownImage[name];
   box.innerHTML = image
     ? `<div class="thumb-replacing"><img alt="" src="${esc(image)}"><span class="spinner"></span></div>
        <p class="muted small">${message}</p>`
@@ -2008,6 +2019,15 @@ function listen(events) {
       // Back under the same name (set up again from another tab): read it now
       else if (state.selected && !state.status[state.selected]) refreshStatus(state.selected);
     } catch { /* keep the current list */ }
+  });
+  // An image was just sent to a display, from this page, another one or the command
+  // line: show it at once, until the display has redrawn and sent its own thumbnail
+  events.addEventListener("sent", (e) => {
+    let msg = {};
+    try { msg = JSON.parse(e.data); } catch { return; }
+    if (!msg.display || !display(msg.display)) return;
+    const preview = `/api/displays/${enc(msg.display)}/sent/image?id=${msg.id}`;
+    waitForNewThumb(msg.display, "Sent: this is the image. Waiting for the display to redraw and send its own thumbnail (often a minute or more)…", preview);
   });
   events.addEventListener("thumbnail", (e) => {
     let msg = {};

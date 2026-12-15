@@ -56,7 +56,7 @@ Drop an image on **Show an image**, or click it to choose one. A preview shows i
 
 Every display card has a **"What is on the screen"** card: the last thumbnail the display sent, with its content name, content type and timestamp (click it for full size), plus an **Ask the display** button.
 
-`emdx serve` starts the thumbnail receiver (HTTPS on port 6869, like the ePaper app) when it boots, so a display also posts a new thumbnail by itself whenever what it shows changes. Only the newest one per display is kept, in memory and on disk: the previous file is deleted. Uploads are only taken from the saved displays' addresses, and each one is matched to the display at the address it came from. Every thumbnail is turned upright from the display's orientation (a portrait screen arrives sideways), read from the display when it uploads:
+`emdx serve` starts the thumbnail receiver (HTTPS on port 6869 like the ePaper app, or the first free one of 6870-6879) when it boots, so a display also posts a new thumbnail by itself whenever what it shows changes. It only does so once it has finished redrawing, which can take a minute or more: meanwhile the page shows the image just sent, darkened with a spinner, whether it was sent from the page or from the command line (`emdx show-image`, `identify` and `setup` tell a running `emdx serve` what they sent, through the `serve.url` file it keeps next to the saved displays; only this computer is contacted, never the display). Only the newest one per display is kept, in memory and on disk: the previous file is deleted. Uploads are only taken from the saved displays' addresses, and each one is matched to the display at the address it came from. Every thumbnail is turned upright from the display's orientation (a portrait screen arrives sideways), read from the display when it uploads:
 
 ```bash
 curl localhost:3001/api/displays/lobby/thumbnail      # newest one, or 404
@@ -110,6 +110,8 @@ The page uses a JSON API under `/api`, which scripts can use too (same lack of l
 | `POST /api/displays/{name}/slideshow`, `…/schedule` | send a slideshow or a schedule (multipart forms, like the page sends them) |
 | `GET`/`PUT /api/displays/{name}/slideshow/saved`, `GET …/slideshow/image/{id}`, `POST …/slideshow/send` | the saved slideshow of the editor, its images, and sending it |
 | `POST /api/displays/{name}/identify` | show the identification image |
+| `POST /api/displays/{name}/sent` | an image just sent to it elsewhere (body: the image): open pages show it until the display's thumbnail comes |
+| `GET /api/displays/{name}/sent/image` | a small JPEG of the image last sent to it |
 | `POST /api/displays/{name}/refresh-now` | screen protection refresh now |
 | `GET`/`POST /api/displays/{name}/thumbnail`, `GET …/thumbnail/image` | see [What is on the screen](#see-what-is-on-the-screen) |
 | `POST /api/displays/{name}/change-pin` | set a new display PIN (`newPin`) on the display, then save it |
@@ -120,5 +122,5 @@ The page uses a JSON API under `/api`, which scripts can use too (same lack of l
 | `GET /api/discover` | displays answering on the network |
 | `GET /api/features` | version, licence, project page, and whether Bluetooth setup is built in |
 | `GET /api/wifi`, `POST /api/wifi/scan` | Wi-Fi networks around this computer; scan again |
-| `GET /api/events` | server-sent events: `displays` (the saved list changed), `thumbnail` (one was received), `wifi` (new scan) |
+| `GET /api/events` | server-sent events: `displays` (the saved list changed, here or from the command line: the settings file is checked every 2 seconds), `sent` (an image was just sent to a display), `thumbnail` (one was received), `wifi` (new scan) |
 | `GET /api/ble/scan`, `POST /api/ble/provision` | Bluetooth scan and setup (only when built with Bluetooth) |
