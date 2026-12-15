@@ -119,7 +119,7 @@ A display never sends its picture on request: it *uploads* it. `emdx` starts a s
 emdx thumbnail                     # ask, wait for it, save it, print the path (on stdout)
 emdx -d lobby thumbnail --open     # …and open it
 emdx thumbnail --watch             # keep listening: a display posts one whenever its screen changes
-emdx thumbnail --listen-only       # only the receiver, no display configured
+emdx thumbnail --listen-only       # only the receiver, no display contacted, no time limit
 emdx thumbnail --rotate none --out /tmp/shots   # as sent (default: auto, upright from the orientation; or 90, 180, 270)
 emdx thumbnail --plain-http        # plain HTTP on 6868 instead (the app with "Secure Mobile CMS" off)
 ```

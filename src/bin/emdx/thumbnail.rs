@@ -15,7 +15,6 @@ use emdx_controller::{
     local_ip,
     mdc::{content_player, Device, DEFAULT_CONNECT_TIMEOUT},
     thumbnail::{self, Upload},
-    wol,
 };
 
 use crate::{
@@ -49,9 +48,9 @@ pub(crate) struct ThumbnailArgs {
     /// it open until the upload arrives (the app keeps its socket open)
     #[arg(long)]
     pub no_hold: bool,
-    /// Seconds to wait for the display to upload
-    #[arg(long, default_value_t = 45)]
-    pub timeout: u64,
+    /// Seconds to wait for the display to upload (default: 45; with --listen-only, no limit)
+    #[arg(long)]
+    pub timeout: Option<u64>,
     /// Keep listening for later uploads: a panel uploads again whenever its content changes
     #[arg(long)]
     pub watch: bool,
@@ -119,6 +118,12 @@ pub(crate) async fn run(
         true => None,
         false => Some(args.device.target(display, saved)?),
     };
+    // Awake (woken and waited for, like other commands) and at its current address,
+    // before the receiver works out the address it reaches us at
+    let device = match device {
+        Some(d) if !args.no_wake => Some(crate::settings::reach(&d).await?),
+        other => other,
+    };
 
     let local_ip = match &args.local_ip {
         Some(ip) => ip.clone(),
@@ -151,20 +156,18 @@ pub(crate) async fn run(
     };
     emdx_controller::say!("📥 Waiting for an upload at {url}");
 
-    let timeout = Duration::from_secs(args.timeout.max(1));
+    // --listen-only waits for the display to upload by itself, which may take a while
+    let timeout = match (args.timeout, args.listen_only) {
+        (Some(secs), _) => Some(Duration::from_secs(secs.max(1))),
+        (None, true) => None,
+        (None, false) => Some(Duration::from_secs(45)),
+    };
     // Uploaded while the MDC session was still open
     let mut early = None;
     // `--rotate auto`: 90° clockwise for portrait, as the ePaper app does
     let mut degrees = args.rotate.degrees().unwrap_or(0);
     let auto = args.rotate.degrees().is_none();
     if let Some(device) = &device {
-        if !args.no_wake {
-            if let Some(mac) = &device.mac {
-                emdx_controller::say!("🔄 Waking up device...");
-                wol::wake(mac).await?;
-                tokio::time::sleep(Duration::from_secs(1)).await;
-            }
-        }
         emdx_controller::say!("🔄 Connecting to {}...", label(device));
         let url = url.clone();
         let cert_pem = endpoint.cert_pem.clone();
@@ -199,7 +202,8 @@ pub(crate) async fn run(
                 emdx_controller::say!(
                     "⏳ Keeping the MDC session open until the upload arrives..."
                 );
-                Ok(Some(endpoint.wait(timeout).await))
+                let _waiting = emdx_controller::log::wait_spinner(timeout);
+                Ok(Some(endpoint.wait(timeout.unwrap_or(Duration::MAX)).await))
             })
             .await
             .with_context(|| {
@@ -214,9 +218,11 @@ pub(crate) async fn run(
     loop {
         let upload = if let Some(result) = early.take() {
             result?
-        } else if first {
+        } else if let (true, Some(timeout)) = (first, timeout) {
+            let _waiting = emdx_controller::log::wait_spinner(Some(timeout));
             endpoint.wait(timeout).await?
         } else {
+            let _waiting = emdx_controller::log::wait_spinner(None);
             endpoint
                 .next()
                 .await
@@ -234,7 +240,8 @@ pub(crate) async fn run(
 }
 
 async fn report(upload: Upload, degrees: u16, as_json: bool, open: bool) -> Result<()> {
-    println!();
+    // Progress only: stdout holds nothing but the saved path (or the JSON)
+    emdx_controller::say!("");
     for line in upload.summary() {
         emdx_controller::say!("   {line}");
     }
@@ -265,7 +272,10 @@ async fn report(upload: Upload, degrees: u16, as_json: bool, open: bool) -> Resu
                 )
             })
             .and_then(|jpeg| {
-                let path = saved_at.with_extension("view.jpg");
+                // In the temporary folder: the thumbnails folder keeps only the
+                // current thumbnail of each display
+                let stem = saved_at.file_stem().unwrap_or_default().to_string_lossy();
+                let path = std::env::temp_dir().join(format!("emdx-{stem}.jpg"));
                 std::fs::write(&path, jpeg)?;
                 Ok(path)
             });
