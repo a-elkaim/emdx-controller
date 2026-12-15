@@ -951,35 +951,12 @@ pub(crate) async fn poe_plus(device: &Target, value: Option<&str>, yes: bool) ->
     };
     let mut s = connect(device).await?;
     // On Wi-Fi, PoE+ needs a new network setup over Bluetooth. Like the app, which
-    // then puts the display in pairing mode itself, offer to do that first.
+    // then puts the display in pairing mode and takes you through the setup: pairing
+    // mode, then the setup itself, with everything it needs already known
     if wanted == Some(true) && std::io::stdin().is_terminal() {
         let wired = s.wired().await.context("reading the network in use");
         if matches!(wired, Ok(false)) {
-            s.close().await;
-            println!(
-                "The display is on Wi-Fi, and PoE+ needs the wired network: it has to be set \
-                 up again over Bluetooth, choosing PoE+ (like the ePaper app does)."
-            );
-            if !confirm(
-                &mut Terminal,
-                &format!("Put {} in pairing mode now?", label(device)),
-                true,
-            )? {
-                println!("Nothing changed.");
-                return Ok(());
-            }
-            let mut s = connect(device).await?;
-            let sent = s.turn_on_ble(PAIRING_MODE_VALUE).await;
-            s.close().await;
-            sent?;
-            let name = device.name.as_deref().unwrap_or("<name>");
-            println!("✅ Pairing mode on: the display's LED should blink blue.");
-            println!(
-                "   Plug the PoE+ dongle into its power USB port, then run \
-                 `emdx setup {name} --poe-plus` with its display PIN as the pairing PIN \
-                 (or \"Set up a new display\" in `emdx serve`, choosing PoE+)."
-            );
-            return Ok(());
+            return poe_plus_from_wifi(device, s).await;
         }
     }
     if wanted == Some(false) && !yes {
@@ -1032,6 +1009,108 @@ pub(crate) async fn poe_plus(device: &Target, value: Option<&str>, yes: bool) ->
     .await;
     s.close().await;
     result
+}
+
+/// `poe-plus on` for a display on Wi-Fi, in a terminal: pairing mode, then the setup
+/// with PoE+, keeping everything else as it is (name, display PIN, settings, terms,
+/// what it shows). The settings are read first and the setup sends them back
+/// unchanged: only the network changes.
+async fn poe_plus_from_wifi(device: &Target, mut s: Session) -> Result<()> {
+    let current = async {
+        let portrait = s.portrait().await?;
+        let sleep_time = s.sleep_time().await?;
+        let standby = s.network_standby().await;
+        let refresh = s.daily_refresh().await?;
+        let device_name = s.device_name().await.ok();
+        let terms = s.terms().await.ok().and_then(|t| t.agreed);
+        anyhow::Ok((portrait, sleep_time, standby, refresh, device_name, terms))
+    }
+    .await;
+    s.close().await;
+    let (portrait, sleep_time, standby, refresh, device_name, terms) =
+        current.context("reading its settings, to keep them through the new setup")?;
+
+    println!(
+        "The display is on Wi-Fi, and PoE+ needs the wired network: it is set up again \
+         over Bluetooth with PoE+, like the ePaper app does. Its name, display PIN and \
+         settings stay as they are."
+    );
+    if !confirm(
+        &mut Terminal,
+        &format!("Put {} in pairing mode and set it up with PoE+?", label(device)),
+        true,
+    )? {
+        println!("Nothing changed.");
+        return Ok(());
+    }
+    let mut s = connect(device).await?;
+    let sent = s.turn_on_ble(PAIRING_MODE_VALUE).await;
+    s.close().await;
+    sent?;
+    println!("✅ Pairing mode on: the display's LED should blink blue.");
+    crate::setup::Console::ask(
+        &mut Terminal,
+        "Plug the PoE+ dongle into the display's power USB port and its Ethernet cable \
+         into a PoE+ switch or injector, then press Enter... ",
+    )?;
+
+    #[cfg(feature = "ble")]
+    {
+        // Recognized from an earlier setup: no need to pick it from a scan
+        let address = device.name.as_deref().and_then(|name| {
+            let path = crate::config::default_path().ok()?;
+            crate::config::load(&path)
+                .ok()?
+                .displays
+                .get(name)?
+                .bluetooth
+                .clone()
+        });
+        let args = crate::provision::ProvisionArgs {
+            name: device.name.clone(),
+            address,
+            // Set up before: its pairing PIN is its display PIN, which it keeps
+            pairing_pin: Some(device.pin.clone()),
+            wifi: None,
+            wired: false,
+            poe_plus: true,
+            ip: None,
+            gateway: None,
+            dns: None,
+            wifi_password: None,
+            accept_terms: terms == Some(true),
+            decline_terms: terms != Some(true),
+            display_pin: Some(device.pin.clone()),
+            device_name,
+            orientation: Some(if portrait {
+                crate::OrientationArg::Portrait
+            } else {
+                crate::OrientationArg::Landscape
+            }),
+            sleep_time: Some(match sleep_time.minutes() {
+                Some(m) => m.to_string(),
+                None => "off".to_string(),
+            }),
+            network_standby: standby.map(|on| if on { "on" } else { "off" }.to_string()),
+            daily_refresh: Some(format!("{:02}:{:02}", refresh.hour, refresh.minute)),
+            list: false,
+            probe: false,
+            scan_time: 8,
+            no_save: false,
+            // What it shows stays: no identification image
+            no_placeholder: true,
+        };
+        crate::provision::run(args).await
+    }
+    #[cfg(not(feature = "ble"))]
+    {
+        let name = device.name.as_deref().unwrap_or("<name>");
+        println!(
+            "   This emdx was built without Bluetooth: set it up from one that has it, \
+             with `emdx setup {name} --poe-plus` and its display PIN as the pairing PIN."
+        );
+        Ok(())
+    }
 }
 
 /// The ePaper app's "Sleep mode" setting. It isn't a display setting of its own:

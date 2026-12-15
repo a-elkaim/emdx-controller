@@ -596,16 +596,16 @@ function renderStatusParts() {
       // app, put the display in pairing mode first, then open the setup for it.
       if (key === "poePlus" && value === true && s.settings.network === "wifi") {
         el.checked = false;
+        if (!state.bluetooth) {
+          toast("PoE+ needs a new setup over Bluetooth, and this emdx was built without it: use `emdx poe-plus on` on a computer with Bluetooth.");
+          return;
+        }
         if (!(await confirmDialog(
           `Set ${d.name} up with PoE+?`,
-          "It is on Wi-Fi, and PoE+ needs the wired network: it has to be set up again over Bluetooth, choosing PoE+. It is put in pairing mode now (its LED blinks blue), then the setup opens: plug the PoE+ dongle into its power USB port, and use its display PIN as the pairing PIN.",
-          "Pairing mode and setup",
+          "It is on Wi-Fi, and PoE+ needs the wired network: it is put in pairing mode and set up again over Bluetooth with PoE+, like the ePaper app does. Its name, display PIN, settings and what it shows stay as they are. First plug the PoE+ dongle into its power USB port, and the dongle's Ethernet cable into a PoE+ switch or injector.",
+          "It's plugged in: set it up",
         ))) return;
-        try {
-          await busy(null, () => api("POST", `${base}/pairing-mode`), { quiet: !state.bluetooth });
-        } catch { return; }
-        // Without Bluetooth here, the setup is done elsewhere (the message says so)
-        if (state.bluetooth) openProvision({ network: "poe-plus", name: d.name });
+        await runSetup(d.name, () => fetch(`${base}/poe-plus-setup`, { method: "POST" }));
         return;
       }
       // PoE+ off over the wired network: it may lose its connection (the app doesn't ask)
@@ -1623,16 +1623,10 @@ $("#form-add").addEventListener("submit", async (e) => {
 // ─── Bluetooth setup ─────────────────────────────────────────────────────────
 
 let provisionAddress = null;
-/** The saved display this setup is for (opened from its PoE+ switch): it may keep its name */
-let provisionReplaces = null;
 
-/** The setup dialog; `prefill` sets the network and name (PoE+ asked from a display) */
-function openProvision(prefill = {}) {
+function openProvision() {
   const form = $("#form-provision");
   form.reset();
-  if (prefill.network) form.elements.network.value = prefill.network;
-  if (prefill.name) form.elements.name.value = prefill.name;
-  provisionReplaces = prefill.name ?? null;
   provisionAddress = null;
   $("#scan-list").innerHTML = "";
   $("#scan-status").textContent = "";
@@ -1850,7 +1844,7 @@ $("#form-provision").addEventListener("submit", async (e) => {
   const form = e.target, f = new FormData(form), err = $(".form-error", form);
   err.hidden = true;
   const body = {
-    name: f.get("name").trim(), replaces: provisionReplaces, address: provisionAddress,
+    name: f.get("name").trim(), address: provisionAddress,
     pairingPin: f.get("pairingPin").trim() || null,
     network: f.get("network"),
     ssid: f.get("network") === "wifi" ? f.get("ssid").trim() || null : null,
@@ -1875,27 +1869,39 @@ $("#form-provision").addEventListener("submit", async (e) => {
   delete err.dataset.missing;
 
   // The progress gets its own pop-up; the form stays as filled in, to go back to it
-  const setup = $("#dlg-provision"), dlg = $("#dlg-setup-progress");
+  const setup = $("#dlg-provision");
+  setup.close();
+  await runSetup(body.name,
+    () => fetch("/api/ble/provision", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }),
+    () => setup.showModal());
+});
+
+/**
+ * Show a setup's progress in its own pop-up, from a request that streams JSON lines
+ * (`{msg}`…, then `{done}` or `{error}`). `back`, if given, reopens what started it
+ * after a failure.
+ */
+async function runSetup(name, request, back = null) {
+  const dlg = $("#dlg-setup-progress");
   const log = $("#setup-progress-log"), title = $("#setup-progress-title");
-  const close = $("#setup-progress-close"), back = $("#setup-progress-back"), failure = $("#setup-progress-error");
-  title.textContent = `Setting up ${body.name}…`;
+  const close = $("#setup-progress-close"), backBtn = $("#setup-progress-back"), failure = $("#setup-progress-error");
+  title.textContent = `Setting up ${name}…`;
   log.textContent = "";
   failure.hidden = true;
-  back.hidden = true;
+  backBtn.hidden = true;
   close.disabled = true;
   dlg.classList.remove("ok", "failed");
   let running = true;
   // It runs on the server whatever happens here: no closing it half-way (Escape)
   dlg.oncancel = (ev) => { if (running) ev.preventDefault(); };
   close.onclick = () => dlg.close();
-  back.onclick = () => { dlg.close(); setup.showModal(); };
-  setup.close();
+  backBtn.onclick = () => { dlg.close(); back?.(); };
   dlg.showModal();
   // Newest line always in view
   const line = (t) => { log.textContent += t + "\n"; log.scrollTop = log.scrollHeight; };
   let done = null;
   try {
-    const res = await fetch("/api/ble/provision", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    const res = await request();
     if (!res.ok || !res.body) throw new Error((await res.json().catch(() => ({}))).error || `${res.status}`);
     const reader = res.body.getReader();
     const dec = new TextDecoder();
@@ -1920,18 +1926,18 @@ $("#form-provision").addEventListener("submit", async (e) => {
     await loadDisplays(done.name);
   } catch (ex) {
     line(`❌ ${ex.message}`);
-    title.textContent = `Setting up ${body.name} failed`;
+    title.textContent = `Setting up ${name} failed`;
     dlg.classList.add("failed");
     failure.textContent = ex.message;
     failure.hidden = false;
     // Fix what is wrong in the form and try again
-    back.hidden = false;
+    backBtn.hidden = !back;
   } finally {
     running = false;
     close.disabled = false;
     log.scrollTop = log.scrollHeight;
   }
-});
+}
 
 // ─── Boot ────────────────────────────────────────────────────────────────────
 

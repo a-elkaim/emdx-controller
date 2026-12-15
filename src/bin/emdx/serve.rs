@@ -667,7 +667,8 @@ fn router(app: App) -> Router {
     #[cfg(feature = "ble")]
     let r = r
         .route("/api/ble/scan", get(ble::scan))
-        .route("/api/ble/provision", post(ble::provision));
+        .route("/api/ble/provision", post(ble::provision))
+        .route("/api/displays/{name}/poe-plus-setup", post(ble::poe_plus_setup));
     r.layer(DefaultBodyLimit::max(64 * 1024 * 1024))
         .layer(axum::middleware::from_fn_with_state(
             app.clone(),
@@ -1855,6 +1856,9 @@ mod ble {
         /// `HH:MM`
         #[serde(default)]
         daily_refresh: Option<String>,
+        /// Leave what the display shows: no identification image at the end
+        #[serde(default)]
+        no_placeholder: bool,
     }
 
     /// Runs the whole setup and streams progress as JSON lines:
@@ -1863,6 +1867,103 @@ mod ble {
         State(app): State<App>,
         Json(req): Json<ProvisionRequest>,
     ) -> Response {
+        stream_setup(app, move |app, tx| async move { run(&app, req, &tx).await })
+    }
+
+    /// PoE+ for a saved display on Wi-Fi, like the app's PoE+ switch: its settings are
+    /// read, it is put in pairing mode, then set up again over Bluetooth with PoE+,
+    /// keeping its name, display PIN, settings, terms and what it shows. Streams like
+    /// [`provision`].
+    pub(super) async fn poe_plus_setup(
+        State(app): State<App>,
+        Path(name): Path<String>,
+    ) -> Response {
+        stream_setup(app, move |app, tx| async move {
+            let req = poe_plus_request(&app, &name, &tx).await?;
+            run(&app, req, &tx).await
+        })
+    }
+
+    /// Read what the new setup must keep, then pairing mode
+    async fn poe_plus_request(
+        app: &App,
+        name: &str,
+        tx: &tokio::sync::mpsc::UnboundedSender<Value>,
+    ) -> anyhow::Result<ProvisionRequest> {
+        let say = |m: &str| {
+            emdx_controller::say!("{m}");
+            let _ = tx.send(json!({ "msg": m }));
+        };
+        let t = app.target(name).map_err(|e| anyhow::anyhow!(e.1))?;
+        let _g = app.lock(&t).await;
+        let mut s = settings::connect(&t).await?;
+        say("📖 Reading its settings, to keep them through the new setup...");
+        let current = async {
+            if s.wired().await? {
+                anyhow::bail!("it is already on the wired network: turn PoE+ on with its switch");
+            }
+            let portrait = s.portrait().await?;
+            let sleep_time = s.sleep_time().await?;
+            let standby = s.network_standby().await;
+            let refresh = s.daily_refresh().await?;
+            let device_name = s.device_name().await.ok();
+            let terms = s.terms().await.ok().and_then(|t| t.agreed);
+            Ok((portrait, sleep_time, standby, refresh, device_name, terms))
+        }
+        .await;
+        let current = match current {
+            Ok(c) => {
+                say("🔵 Pairing mode...");
+                let sent = s.turn_on_ble(settings::PAIRING_MODE_VALUE).await;
+                s.close().await;
+                sent?;
+                c
+            }
+            Err(e) => {
+                s.close().await;
+                return Err(e);
+            }
+        };
+        let (portrait, sleep_time, standby, refresh, device_name, terms) = current;
+        // Recognized from an earlier setup: no need to pick it from a scan
+        let address = app
+            .load()
+            .ok()
+            .and_then(|cfg| cfg.displays.get(name).and_then(|d| d.bluetooth.clone()));
+        Ok(ProvisionRequest {
+            name: name.to_string(),
+            replaces: Some(name.to_string()),
+            address,
+            // Set up before: its pairing PIN is its display PIN, which it keeps
+            pairing_pin: Some(t.pin.clone()),
+            network: Some("poe-plus".into()),
+            ssid: None,
+            ip: None,
+            subnet_mask: None,
+            gateway: None,
+            dns: None,
+            password: None,
+            accept_terms: terms == Some(true),
+            decline_terms: terms != Some(true),
+            display_pin: Some(t.pin.clone()),
+            device_name,
+            orientation: Some(if portrait { "portrait" } else { "landscape" }.into()),
+            sleep_time: Some(match sleep_time.minutes() {
+                Some(m) => m.to_string(),
+                None => "off".into(),
+            }),
+            network_standby: standby,
+            daily_refresh: Some(format!("{:02}:{:02}", refresh.hour, refresh.minute)),
+            no_placeholder: true,
+        })
+    }
+
+    /// Run a setup on a thread of its own and stream its progress as JSON lines
+    fn stream_setup<F, Fut>(app: App, setup: F) -> Response
+    where
+        F: FnOnce(App, tokio::sync::mpsc::UnboundedSender<Value>) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = anyhow::Result<Value>>,
+    {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
         // The setup flow holds non-Send callbacks across awaits: give it its
         // own thread and runtime
@@ -1879,7 +1980,7 @@ mod ble {
                 .enable_all()
                 .build();
             let result = match rt {
-                Ok(rt) => rt.block_on(run(&app, req, &tx)),
+                Ok(rt) => rt.block_on(setup(app, tx.clone())),
                 Err(e) => Err(e.into()),
             };
             let _ = tx.send(match result {
@@ -2097,6 +2198,10 @@ mod ble {
             mac,
         };
         let network_row = plan.network.row();
+        if req.no_placeholder {
+            say(&format!("🎉 Setup complete: {host}"));
+            return Ok(json!({ "name": req.name, "host": host, "termsAccepted": done.terms_accepted }));
+        }
         say("🖼  Showing the identification image...");
         let shown = async {
             let jpeg = crate::identification_image(&target, &req.name, Some(network_row)).await?;
