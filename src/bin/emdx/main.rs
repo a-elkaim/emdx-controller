@@ -518,6 +518,10 @@ pub(crate) fn label(t: &Target) -> String {
 
 async fn run(cli: Cli) -> Result<()> {
     emdx_controller::cms::set_plain_http(cli.content_http);
+    // One certificate for every emdx process: the display trusts only the last one pushed
+    if let Ok(path) = config::default_path() {
+        emdx_controller::thumbnail::CmsCert::keep_in(path.with_file_name("cms-server.pem"));
+    }
     let display = cli.display.as_deref();
     match cli.command {
         Command::Add {

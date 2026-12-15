@@ -79,18 +79,68 @@ impl CmsCert {
     /// The one certificate of this process, made on first use. Like the app, whose
     /// single server answers for content and thumbnails alike: the display keeps one
     /// `CMSServer.crt`, so every server here must present the same one.
+    ///
+    /// With a file set by [`CmsCert::keep_in`], it is also the one of every other emdx
+    /// process: a thumbnail the display posts after `emdx show-image` reaches
+    /// `emdx serve`, or `emdx thumbnail --listen-only`, only if they present the
+    /// certificate it was last given.
     pub fn shared(local_ip: &str) -> Result<Self> {
         static SHARED: std::sync::Mutex<Option<CmsCert>> = std::sync::Mutex::new(None);
         let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(cert) = shared.as_ref() {
             return Ok(cert.clone());
         }
-        let cert = Self::generate(local_ip)?;
+        let cert = match STORE.get() {
+            Some(path) => Self::load_or_create(path, local_ip)?,
+            None => Self::generate(local_ip)?.0,
+        };
         *shared = Some(cert.clone());
         Ok(cert)
     }
 
-    pub fn generate(local_ip: &str) -> Result<Self> {
+    /// Keep the certificate and its key in `path` (owner-only), made there on first
+    /// use and reused by every emdx process after that. Set once, before any server
+    /// starts; later calls are ignored.
+    pub fn keep_in(path: PathBuf) {
+        let _ = STORE.set(path);
+    }
+
+    fn load_or_create(path: &Path, local_ip: &str) -> Result<Self> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => match Self::from_saved(&text) {
+                Ok(cert) => return Ok(cert),
+                Err(e) => crate::say_err!(
+                    "⚠️  Making a new certificate, {} is unusable: {e:#}",
+                    path.display()
+                ),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+        }
+        let (cert, key_pem) = Self::generate(local_ip)?;
+        let saved = format!("{}\n{key_pem}", cert.pem);
+        if let Err(e) = write_private(path, saved.as_bytes()) {
+            // Still usable by this process; only other processes can't share it
+            crate::say_err!("⚠️  Couldn't save the certificate to {}: {e:#}", path.display());
+        }
+        Ok(cert)
+    }
+
+    /// The certificate PEM followed by its PKCS#8 key PEM, as [`load_or_create`] saves them.
+    fn from_saved(text: &str) -> Result<Self> {
+        use rustls::pki_types::{pem::PemObject, CertificateDer};
+        const END: &str = "-----END CERTIFICATE-----";
+        let end = text.find(END).context("no certificate in it")? + END.len();
+        let pem = text[..end].trim().to_string();
+        let der = CertificateDer::from_pem_slice(pem.as_bytes()).context("bad certificate")?;
+        let key = PrivateKeyDer::from_pem_slice(&text.as_bytes()[end..]).context("bad key")?;
+        Ok(Self {
+            pem,
+            config: server_config(der, key)?,
+        })
+    }
+
+    pub fn generate(local_ip: &str) -> Result<(Self, String)> {
         let mut names = vec!["0.0.0.0".to_string(), "localhost".to_string()];
         if !local_ip.is_empty() && !names.iter().any(|n| n == local_ip) {
             names.push(local_ip.to_string());
@@ -102,18 +152,51 @@ impl CmsCert {
         let key = rcgen::KeyPair::generate()?;
         let cert = params.self_signed(&key)?;
         let pem = cert.pem().replace("\r\n", "\n").trim_end().to_string();
+        let key_pem = key.serialize_pem();
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der()));
-        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+        Ok((
+            Self {
+                pem,
+                config: server_config(cert.der().clone(), key)?,
+            },
+            key_pem,
         ))
-        .with_safe_default_protocol_versions()?
-        .with_no_client_auth()
-        .with_single_cert(vec![cert.der().clone()], key)?;
-        Ok(Self {
-            pem,
-            config: Arc::new(config),
-        })
     }
+}
+
+/// Where [`CmsCert::shared`] keeps the certificate, if anywhere.
+static STORE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+fn server_config(
+    cert: rustls::pki_types::CertificateDer<'static>,
+    key: PrivateKeyDer<'static>,
+) -> Result<Arc<rustls::ServerConfig>> {
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()?
+    .with_no_client_auth()
+    .with_single_cert(vec![cert], key)?;
+    Ok(Arc::new(config))
+}
+
+/// Write `bytes` to `path` atomically, readable by the owner only (it holds a private key).
+fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::{io::Write as _, os::unix::fs::OpenOptionsExt as _};
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
 }
 
 /// TCP + TLS, so the receiver can serve `https://…:6869` like the app's Netty server.
@@ -999,11 +1082,30 @@ mod tests {
 
     #[test]
     fn cms_cert_pem_has_the_apps_shape() {
-        let cert = CmsCert::generate("192.168.1.5").unwrap();
+        let cert = CmsCert::generate("192.168.1.5").unwrap().0;
         assert!(cert.pem.starts_with("-----BEGIN CERTIFICATE-----\n"));
         assert!(cert.pem.ends_with("\n-----END CERTIFICATE-----"));
         assert!(!cert.pem.contains('\r'));
         assert!(cert.pem.lines().all(|l| l.len() <= 64));
+    }
+
+    /// Every emdx process must present the certificate the display was last given
+    #[test]
+    fn a_saved_cms_cert_is_reused_and_private() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cms-server.pem");
+        let first = CmsCert::load_or_create(&path, "192.168.1.5").unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let again = CmsCert::load_or_create(&path, "10.0.0.2").unwrap();
+        assert_eq!(first.pem, again.pem);
+
+        // A damaged file is replaced, not fatal
+        std::fs::write(&path, "junk").unwrap();
+        let fresh = CmsCert::load_or_create(&path, "192.168.1.5").unwrap();
+        assert_ne!(fresh.pem, first.pem);
+        assert_eq!(CmsCert::load_or_create(&path, "").unwrap().pem, fresh.pem);
     }
 
     #[test]
