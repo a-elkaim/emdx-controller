@@ -867,7 +867,7 @@ pub fn contact_info_label(code: u16) -> Option<&'static str> {
         0x8000 => "Model",
         0x8001 => "Serial number",
         0x8002 => "Software",
-        0x8003 => "Status",
+        0x8003 => "Status code",
         0x8004 => "Sub-micom",
         0x8005 => "Wired MAC",
         0x8006 => "Wi-Fi MAC",

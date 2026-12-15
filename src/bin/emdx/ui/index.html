@@ -51,10 +51,10 @@
         </div>
         <ul id="discover-list" class="choice-list"></ul>
       </fieldset>
-      <label>Name <input name="name" required pattern="[A-Za-z0-9_-]{1,32}" placeholder="lobby" autocomplete="off"></label>
+      <label>Name <input name="name" required pattern="[A-Za-z0-9_\-]{1,32}" placeholder="lobby" autocomplete="off"></label>
       <div class="row2">
         <label>IP address <input name="host" required placeholder="192.168.1.34" autocomplete="off"></label>
-        <label>Display PIN <input name="pin" required inputmode="numeric" pattern="\d{6}" placeholder="6 digits" autocomplete="off"></label>
+        <label>Display PIN <input name="pin" type="password" required inputmode="numeric" pattern="\d{6}" placeholder="6 digits" autocomplete="off"></label>
       </div>
       <label><span>MAC address <span class="muted">(optional, for Wake-on-LAN; read from the display when possible)</span></span>
         <input name="mac" placeholder="AA:BB:CC:DD:EE:FF" autocomplete="off"></label>
@@ -87,8 +87,8 @@
         </div>
         <ul id="scan-list" class="choice-list"></ul>
         <div class="row2">
-          <label><span>Pairing PIN <span class="muted">(under the QR code)</span></span><input name="pairingPin" inputmode="numeric" pattern="\d{6}" minlength="6" maxlength="6" required placeholder="6 digits" autocomplete="off"></label>
-          <label><span>Display Name</span><input name="name" required pattern="[A-Za-z0-9_-]{1,32}" maxlength="32" placeholder="lobby" autocomplete="off"></label>
+          <label><span>Pairing PIN <span class="muted">(under the QR code)</span></span><input name="pairingPin" type="password" inputmode="numeric" pattern="\d{6}" minlength="6" maxlength="6" required placeholder="6 digits" autocomplete="off"></label>
+          <label><span>Display Name</span><input name="name" required pattern="[A-Za-z0-9_\-]{1,32}" maxlength="32" placeholder="lobby" autocomplete="off"></label>
         </div>
       </fieldset>
 
@@ -208,9 +208,9 @@
     <form id="form-network" class="stack">
       <h3>EMDX Settings</h3>
       <p class="muted">How emdx reaches this display. Shared with the <span class="mono">emdx</span> command line.</p>
-      <label>Name <input name="rename" pattern="[A-Za-z0-9_-]{1,32}" required></label>
+      <label>Name <input name="rename" pattern="[A-Za-z0-9_\-]{1,32}" required></label>
       <label>IP address <input name="host" required></label>
-      <label>Saved PIN <input name="pin" inputmode="numeric" pattern="\d{6}"></label>
+      <label>Saved PIN <input name="pin" type="password" inputmode="numeric" pattern="\d{6}" autocomplete="off"></label>
       <p class="muted small">What emdx uses to connect; saving it doesn't change the display. To change
         the display's own PIN, use <strong>Display PIN</strong> in Display settings.</p>
       <label>MAC address <input name="mac" placeholder="for Wake-on-LAN"></label>

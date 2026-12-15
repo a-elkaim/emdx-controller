@@ -478,7 +478,7 @@ function renderStatusParts() {
   }[s.reason];
   $("#d-notice").innerHTML = !s.error ? ""
     : refused ? `<div class="notice warn">${refused}</div>`
-    : `<div class="notice warn">Couldn't reach ${esc(d.name)}: ${esc(s.error)}.<br>${advice}</div>`;
+    : `<div class="notice warn">Couldn't reach ${esc(d.name)}: ${esc(s.error)}${/[.!?]$/.test(s.error) ? "" : "."}<br>${advice}</div>`;
   if (down) {
     if (s.error) {
       $("#settings").innerHTML = '<p class="muted small">Unavailable while the display is unreachable.</p>';
@@ -1283,7 +1283,9 @@ function renderThumb(d, t) {
     box.innerHTML = '<p class="muted small">No thumbnail yet.</p>';
     return;
   }
-  const meta = [t.contentName, t.contentType, t.scheduleDownloadedTimestamp]
+  // An ISO time with its offset (in this computer's time zone): shown the browser's way
+  const when = (v) => (v && /^\d{4}-\d\d-\d\dT.*[+-]\d\d:\d\d$/.test(v) ? new Date(v).toLocaleString() : v);
+  const meta = [t.contentName, t.contentType, when(t.scheduleDownloadedTimestamp)]
     .filter(Boolean).map(esc).join(" · ");
   box.innerHTML = `<img alt="What ${esc(d.name)} is showing" src="${esc(t.image)}"
       title="Show it at full size" tabindex="0" role="button">
@@ -1328,7 +1330,8 @@ async function askThumb(name, { quiet = false } = {}) {
 
 /** Show whatever this display has uploaded, if it ever did. */
 async function refreshThumb(name) {
-  if (!$("#thumb") || state.selected !== name) return;
+  // Renamed or removed meanwhile: its old name is gone
+  if (!$("#thumb") || state.selected !== name || !display(name)) return;
   try {
     renderThumb(display(name), await api("GET", `/api/displays/${enc(name)}/thumbnail`));
   } catch {
@@ -1367,6 +1370,8 @@ function openNetwork(d) {
       const r = await busy($("#network-save"), () => api("PATCH", base, body), { quiet: true });
       dlg.close();
       toast("Saved");
+      // Follow a rename at once: the list update it triggers must not go back to the old name
+      if (state.selected === d.name) state.selected = r.name;
       await loadDisplays(r.name);
     } catch (e) {
       err.textContent = e.message;
@@ -1448,6 +1453,8 @@ function openForget(d) {
   options.hidden = false;
   doneNote.hidden = true;
   close.textContent = "Cancel";
+  close.disabled = false;
+  only.textContent = "Remove from emdx only";
   $("#forget-title").textContent = `Forget ${d.name}?`;
   $("#forget-remove-text").innerHTML = `Removes it from emdx only. <strong>The display keeps working as it
     is:</strong> its network, display PIN, settings and the content sent to it stay. To use it with emdx
@@ -1481,8 +1488,23 @@ function openForget(d) {
     e.preventDefault();
     if (go.disabled) return;
     err.hidden = true;
+    // About two minutes with nothing to show but a spinner: say what is going on.
+    // Closing would hide the outcome, so only stopping it is offered meanwhile.
+    renderForget = null;
+    const started = Date.now();
+    const intro = $("#forget-intro");
+    const tick = () => {
+      const secs = Math.round((Date.now() - started) / 1000);
+      intro.textContent = `Factory reset in progress (${secs} s, usually 1 to 2 minutes): the notice is shown on the display, then it is reset once the notice is drawn.`;
+    };
+    tick();
+    const timer = setInterval(tick, 1000);
+    close.disabled = true;
+    only.textContent = "Stop and remove from emdx only";
     try {
       await busy(go, () => api("POST", `/api/displays/${enc(d.name)}/forget`), { quiet: true });
+      clearInterval(timer);
+      close.disabled = false;
       // Done: the next step happens on the display, so it stays on screen with only Close
       renderForget = null;
       $("#forget-title").textContent = `${d.name} was factory reset`;
@@ -1497,8 +1519,12 @@ function openForget(d) {
       state.selected = null;
       await loadDisplays();
     } catch (ex) {
+      clearInterval(timer);
+      close.disabled = false;
+      only.textContent = "Remove from emdx only";
       // Removed meanwhile with "Remove from emdx only": that one reports it
       if (ex.reason === "removed") return;
+      intro.textContent = "Choose what happens to the display:";
       err.textContent = `Couldn't reach the display, so nothing was changed or removed: ${ex.message}`;
       err.hidden = false;
     }

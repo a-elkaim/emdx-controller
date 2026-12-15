@@ -395,8 +395,9 @@ impl Upload {
             "contentName": self.content_name,
             "contentType": self.content_type,
             "contentPlayerType": self.content_player_type,
-            "thumbnailTimestamp": self.thumbnail_timestamp,
-            "scheduleDownloadedTimestamp": self.schedule_downloaded_timestamp,
+            "thumbnailTimestamp": self.thumbnail_timestamp.as_deref().map(local_time_text),
+            "scheduleDownloadedTimestamp":
+                self.schedule_downloaded_timestamp.as_deref().map(local_time_text),
             "partName": self.part_name,
             "fileName": self.file_name,
             "partContentType": self.part_content_type,
@@ -420,12 +421,15 @@ impl Upload {
         push!("Content id", self.content_id.clone());
         push!("Content type", self.content_type.clone());
         push!("Player type", self.content_player_type.clone());
-        push!("Thumbnail stamp", self.thumbnail_timestamp.clone());
+        push!(
+            "Thumbnail stamp",
+            self.thumbnail_timestamp.as_deref().map(local_time_text)
+        );
         push!(
             "Content downloaded",
             self.schedule_time()
                 .map(|t| t.format("%H:%M %m/%d").to_string())
-                .or_else(|| self.schedule_downloaded_timestamp.clone())
+                .or_else(|| self.schedule_downloaded_timestamp.as_deref().map(local_time_text))
         );
         push!("Multipart part", Some(self.part_name.as_str()));
         push!("Filename", self.file_name.clone());
@@ -498,6 +502,19 @@ fn safe_component(part: &str) -> bool {
         && part
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+}
+
+/// A display timestamp as `2026-12-15 14:21:54` is in UTC (an EM32DX said 14:21 at
+/// 15:21 in Paris): this computer's local time, with its offset. Any other text
+/// is kept as the display sent it.
+pub fn local_time_text(text: &str) -> String {
+    chrono::NaiveDateTime::parse_from_str(text.trim(), "%Y-%m-%d %H:%M:%S")
+        .map(|utc| {
+            utc.and_utc()
+                .with_timezone(&chrono::Local)
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, false)
+        })
+        .unwrap_or_else(|_| text.to_string())
 }
 
 /// `HH:mm MM/dd` (`14:23 06/29`), the app's format; the year is this year.
@@ -620,15 +637,7 @@ impl Endpoint {
         cert: Option<CmsCert>,
     ) -> Result<Self> {
         let listener =
-            match TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], preferred_port))).await {
-                Ok(l) => l,
-                Err(e) => {
-                    crate::say_err!("⚠️  Port {preferred_port} is busy ({e}), using a spare port");
-                    TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], 0)))
-                        .await
-                        .context("no free port for the thumbnail receiver")?
-                }
-            };
+            crate::cms::bind_preferred_or_spare(preferred_port, "receiving thumbnails").await?;
         let port = listener.local_addr()?.port();
         let (tx, rx) = mpsc::unbounded_channel();
         let filter: Arc<RwLock<Option<PeerFilter>>> = Arc::default();
@@ -1024,6 +1033,19 @@ mod tests {
         assert!(name.starts_with("thumbnail_"));
         assert!(name.ends_with(".webp"));
         assert_eq!(p.parent(), Some(Path::new("/cache/SN1")));
+    }
+
+    #[test]
+    fn display_timestamps_are_utc_shown_in_local_time() {
+        let local = local_time_text("2026-12-15 14:21:54");
+        let parsed = chrono::DateTime::parse_from_rfc3339(&local).unwrap();
+        assert_eq!(
+            parsed.with_timezone(&chrono::Utc).to_rfc3339(),
+            "2026-12-15T14:21:54+00:00"
+        );
+        // Not that format: as sent
+        assert_eq!(local_time_text("14:23 06/29"), "14:23 06/29");
+        assert_eq!(local_time_text("1751209800"), "1751209800");
     }
 
     #[test]

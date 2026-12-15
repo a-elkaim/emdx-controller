@@ -363,12 +363,21 @@ pub(crate) async fn run(args: ProvisionArgs) -> Result<()> {
     let pin = match args.pairing_pin.clone() {
         Some(p) => p,
         None if interactive => loop {
-            let question = if set_up_before {
-                "Pairing PIN (this display was set up before and shows no PIN: use its display PIN)"
+            // Set up before, it is the display PIN: a secret, typed hidden
+            let p = if set_up_before {
+                con.ask_secret(
+                    "Pairing PIN (this display was set up before and shows no PIN: use its \
+                     display PIN, hidden): ",
+                )?
+                .trim()
+                .to_string()
             } else {
-                "Pairing PIN (the 6 digits under the QR code on the display)"
+                ask_required(
+                    &mut con,
+                    "Pairing PIN (the 6 digits under the QR code on the display)",
+                    None,
+                )?
             };
-            let p = ask_required(&mut con, question, None)?;
             if valid_pin(&p) {
                 break p;
             }

@@ -425,8 +425,8 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
             .is_ok_and(|cfg| cfg.displays.values().any(|d| config::host_is(&d.host, ip)))
     }));
     emdx_controller::say!(
-        "📥 thumbnails: the saved displays upload to {} (port {})",
-        receiver.url,
+        "📥 thumbnails: the saved displays upload to port {} (each one is given the address \
+         it reaches this computer at)",
         receiver.port
     );
     drain_uploads(receiver, app.clone());
@@ -438,6 +438,13 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
     let listener = TcpListener::bind(addr)
         .await
         .with_context(|| format!("listening on {addr}"))?;
+    if !addr.ip().is_loopback() {
+        emdx_controller::say_err!(
+            "⚠️  The web UI is open to the network on {addr}, and it has no login: anyone who \
+             can reach this computer can control the displays (even change their PINs). Use \
+             --bind 127.0.0.1 (the default) to keep it local."
+        );
+    }
     emdx_controller::say!(
         "🌐 emdx web UI on http://{addr} (displays: {})",
         app.config_path.display()
@@ -709,7 +716,18 @@ async fn add_display(State(app): State<App>, Json(b): Json<NewDisplay>) -> ApiRe
         let mut s = Device::new(&host, &b.pin)
             .connect(DEFAULT_CONNECT_TIMEOUT)
             .await
-            .map_err(|e| ApiError::bad_request(format!("could not log in to {host}: {e}")))?;
+            .map_err(|e| {
+                // Refused before the PIN is even sent: not a wrong PIN
+                let hint = match &e {
+                    mdc::MdcError::Io(io) if io.kind() == std::io::ErrorKind::ConnectionRefused => {
+                        " (the display refused the connection before the PIN was checked: \
+                         another app may be connected to it, or it is blocking logins after \
+                         wrong PINs; wait a minute and try again)"
+                    }
+                    _ => "",
+                };
+                ApiError::bad_request(format!("could not log in to {host}: {e}{hint}"))
+            })?;
         if mac.is_none() {
             mac = s.wifi_mac().await.ok();
         }

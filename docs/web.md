@@ -7,7 +7,7 @@ emdx serve                       # http://127.0.0.1:3001 (scans Wi-Fi every 2 mi
 emdx serve --port 8080 --bind 0.0.0.0    # expose on the network (or EMDX_PORT / EMDX_BIND / EMDX_WIFI_SCAN_EVERY)
 ```
 
-By default, `emdx serve` only listens on `127.0.0.1` (this computer). The web interface and its `/api` endpoints have **no login**: if you expose them on your network with `--bind 0.0.0.0` (or a specific interface address), anyone who can reach the port can control your displays, so use a firewall or reverse proxy on a shared network. The displays connect back to this computer, so your firewall must let them reach TCP ports **6869-6879**: the thumbnail receiver holds 6869 (it only takes uploads from the saved displays' addresses), and images, slideshows and schedules are served from the first free port of 6870-6879 while they are sent.
+By default, `emdx serve` only listens on `127.0.0.1` (this computer). The web interface and its `/api` endpoints have **no login**: if you expose them on your network with `--bind 0.0.0.0` (or a specific interface address), anyone who can reach the port can control your displays, so use a firewall or reverse proxy on a shared network (`emdx serve` warns at start when it isn't bound to this computer only). The displays connect back to this computer, so your firewall must let them reach TCP ports **6869-6879**: the thumbnail receiver holds 6869 (it only takes uploads from the saved displays' addresses), and images, slideshows and schedules are served from the first free port of 6870-6879 while they are sent.
 
 ![The emdx web interface: the saved displays on the left, the selected display's actions and cards on the right](screenshots/web-overview.png)
 

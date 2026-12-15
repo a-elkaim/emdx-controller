@@ -44,6 +44,27 @@ static PLAIN_HTTP: AtomicBool = AtomicBool::new(false);
 /// taken, e.g. by `emdx serve`'s thumbnail receiver or another send in progress
 pub const SPARE_PORTS: std::ops::RangeInclusive<u16> = 6870..=6879;
 
+/// Listen on `preferred` (the app's port), else the first free one of
+/// [`SPARE_PORTS`] (the thumbnail receiver of `emdx serve` holds 6869), so a
+/// firewall rule can name them all; else any port, with a warning. `what` says
+/// what for, in that warning.
+pub(crate) async fn bind_preferred_or_spare(preferred: u16, what: &str) -> Result<TcpListener> {
+    for port in std::iter::once(preferred).chain(SPARE_PORTS) {
+        if let Ok(l) = TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], port))).await {
+            return Ok(l);
+        }
+    }
+    crate::say_err!(
+        "⚠️  Ports {preferred} and {}-{} are all taken: {what} from a random port, which a \
+         firewall may block",
+        SPARE_PORTS.start(),
+        SPARE_PORTS.end()
+    );
+    TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], 0)))
+        .await
+        .with_context(|| format!("no free port for {what}"))
+}
+
 /// Serve content over plain HTTP on port 6868 instead of HTTPS on 6869 (the app
 /// with "Secure Mobile CMS" turned off). Applies to everything sent afterwards.
 pub fn set_plain_http(plain: bool) {
@@ -137,29 +158,7 @@ pub(crate) async fn deliver(
     } else {
         thumbnail::NON_SECURE_PORT
     };
-    // The app's port, else the first free one of a small fixed range (the thumbnail
-    // receiver of `emdx serve` holds 6869), so a firewall rule can name them
-    let mut listener = None;
-    for port in std::iter::once(preferred).chain(SPARE_PORTS) {
-        if let Ok(l) = TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], port))).await {
-            listener = Some(l);
-            break;
-        }
-    }
-    let listener = match listener {
-        Some(l) => l,
-        None => {
-            crate::say_err!(
-                "⚠️  Ports {preferred} and {}-{} are all taken: serving the content from a \
-                 random port, which a firewall may block",
-                SPARE_PORTS.start(),
-                SPARE_PORTS.end()
-            );
-            TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], 0)))
-                .await
-                .context("no free port to serve the content from")?
-        }
-    };
+    let listener = bind_preferred_or_spare(preferred, "serving the content").await?;
     let port = listener.local_addr()?.port();
     let base = format!(
         "{}://{local_ip}:{port}",
