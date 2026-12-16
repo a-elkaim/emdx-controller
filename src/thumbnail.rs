@@ -346,7 +346,11 @@ impl Upload {
     pub async fn save(&mut self, out_dir: &Path) -> Result<PathBuf> {
         let path = self.path_in(out_dir);
         let dir = path.parent().context("the thumbnail path has no parent")?;
-        tokio::fs::create_dir_all(dir)
+        // Owner-only, like the rest of emdx's files: what the displays show
+        tokio::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
             .await
             .with_context(|| format!("creating {}", dir.display()))?;
         tokio::fs::write(&path, &self.bytes)
@@ -901,6 +905,19 @@ async fn read_bounded(
     Ok(out)
 }
 
+/// The default thumbnails folder, readable by its owner only (also when it was made
+/// earlier, readable by the group)
+pub fn create_private_dir(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .with_context(|| format!("creating {}", dir.display()))?;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+        .with_context(|| format!("restricting {}", dir.display()))
+}
+
 /// `emdx thumbnail` and `emdx serve` write here unless `--out` says otherwise:
 /// `<config dir>/thumbnails`.
 pub fn default_out_dir(config_path: &Path) -> PathBuf {
@@ -1128,6 +1145,19 @@ mod tests {
         let fresh = CmsCert::load_or_create(&path, "192.168.1.5").unwrap();
         assert_ne!(fresh.pem, first.pem);
         assert_eq!(CmsCert::load_or_create(&path, "").unwrap().pem, fresh.pem);
+    }
+
+    #[test]
+    fn the_thumbnails_folder_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("thumbnails");
+        // Made earlier, readable by the group: tightened
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o775)).unwrap();
+        create_private_dir(&folder).unwrap();
+        let mode = std::fs::metadata(&folder).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
     }
 
     #[test]

@@ -106,12 +106,19 @@ pub(crate) async fn run(
     display: Option<&str>,
     saved: &CliConfig,
 ) -> Result<()> {
+    // The default folder is owner-only; one given with --out is left as it is
     let out_dir = match &args.out {
-        Some(p) => p.clone(),
-        None => thumbnail::default_out_dir(&config::default_path()?),
+        Some(p) => {
+            std::fs::create_dir_all(p)
+                .with_context(|| format!("creating the thumbnail folder {}", p.display()))?;
+            p.clone()
+        }
+        None => {
+            let dir = thumbnail::default_out_dir(&config::default_path()?);
+            thumbnail::create_private_dir(&dir)?;
+            dir
+        }
     };
-    std::fs::create_dir_all(&out_dir)
-        .with_context(|| format!("creating the thumbnail folder {}", out_dir.display()))?;
 
     // --listen-only never opens the MDC socket, so it needs no display at all
     let device = match args.listen_only {
