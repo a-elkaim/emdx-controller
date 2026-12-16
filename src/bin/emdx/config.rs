@@ -134,6 +134,7 @@ impl CliConfig {
     }
 
     /// The name a display is saved under, recognized by its Bluetooth address
+    #[cfg_attr(not(feature = "ble"), allow(dead_code))] // only the Bluetooth setup
     pub fn name_by_bluetooth(&self, address: &str) -> Option<&str> {
         self.displays
             .iter()
@@ -147,6 +148,7 @@ impl CliConfig {
 
     /// The other names this same display is saved under: same MAC or same Bluetooth
     /// address as `entry`
+    #[cfg_attr(not(feature = "ble"), allow(dead_code))] // only the Bluetooth setup
     pub fn same_display(&self, entry: &DisplayEntry, except: &str) -> Vec<String> {
         let norm = emdx_controller::discovery::normalize_mac;
         let mac = entry.mac.as_deref().filter(|m| !m.is_empty()).map(norm);
@@ -170,6 +172,7 @@ impl CliConfig {
     /// for the same display (same MAC or Bluetooth address) so it isn't saved twice.
     /// The default moves to it when it was one of those, or when it is the first.
     /// Returns the names it replaced.
+    #[cfg_attr(not(feature = "ble"), allow(dead_code))] // only the Bluetooth setup
     pub fn save_set_up(&mut self, name: &str, entry: DisplayEntry) -> Result<Vec<String>> {
         validate_name(name)?;
         let replaced = self.same_display(&entry, name);
@@ -346,17 +349,23 @@ pub fn save(path: &Path, config: &CliConfig) -> Result<()> {
 }
 
 fn write(path: &Path, config: &CliConfig) -> Result<()> {
+    write_private(path, &serde_json::to_vec_pretty(config)?)
+}
+
+/// Write `body` to `path` atomically (a temporary file, then renamed), readable by
+/// the owner only: the settings, the web accounts and the history hold secrets or
+/// who did what.
+pub(crate) fn write_private(path: &Path, body: &[u8]) -> Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
     // A name of its own: two writers never share (and truncate) one temporary file
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let tmp = path.with_extension(format!(
-        "json.{}.{}.tmp",
+        "{}.{}.tmp",
         std::process::id(),
         NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
-    let body = serde_json::to_vec_pretty(config)?;
     {
         let mut options = fs::OpenOptions::new();
         options.write(true).create(true).truncate(true);
@@ -369,7 +378,7 @@ fn write(path: &Path, config: &CliConfig) -> Result<()> {
         let mut file = options
             .open(&tmp)
             .with_context(|| format!("writing {}", tmp.display()))?;
-        file.write_all(&body)?;
+        file.write_all(body)?;
         file.sync_all()?;
     }
     fs::rename(&tmp, path).with_context(|| format!("writing {}", path.display()))?;

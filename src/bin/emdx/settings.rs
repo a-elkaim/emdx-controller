@@ -290,6 +290,7 @@ fn login_failed_message(why: &str) -> String {
 }
 
 /// How to put a display in pairing mode by hand (shown when none is found).
+#[cfg_attr(not(feature = "ble"), allow(dead_code))] // only the Bluetooth setup
 pub(crate) const PAIRING_MODE_HELP: &str = "To put the display in pairing mode, press the \
     Bluetooth button on the back of the screen: the LED blinks blue. If nothing happens, the \
     display is asleep: press its power button first (the LED turns green while it wakes up), \
@@ -1105,6 +1106,8 @@ async fn poe_plus_from_wifi(device: &Target, mut s: Session) -> Result<()> {
     }
     #[cfg(not(feature = "ble"))]
     {
+        // Read for the setup, which needs Bluetooth
+        let _ = (portrait, sleep_time, standby, refresh, device_name, terms);
         let name = device.name.as_deref().unwrap_or("<name>");
         println!(
             "   This emdx was built without Bluetooth: set it up from one that has it, \
