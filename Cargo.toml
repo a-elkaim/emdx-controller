@@ -30,6 +30,8 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 # Self-signed certificate of the HTTPS thumbnail receiver (`emdx thumbnail --secure`)
 rcgen = "0.13"
 rpassword = "7"
+# The terminal in raw mode, for the arrow-key picker (already in the build)
+libc = "0.2"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }

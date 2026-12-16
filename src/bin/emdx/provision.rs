@@ -97,6 +97,122 @@ pub(crate) struct ProvisionArgs {
     pub no_placeholder: bool,
 }
 
+/// The display's Wi-Fi network: picked from a scan around this computer (2.4 GHz
+/// only, strongest first) with the arrow keys, "Other network…" last for one not in
+/// the list (a hidden network, say); typed when the scan isn't possible (on Linux it
+/// needs root or CAP_NET_ADMIN) or finds nothing. Without a terminal to pick in, the
+/// list is numbered: Enter takes the first, a number picks one, anything else is
+/// taken as the name itself.
+pub(crate) fn ask_ssid(
+    con: &mut impl Console,
+    scanned: Result<Vec<crate::wifi::WifiNetwork>>,
+) -> Result<String> {
+    let networks = match scanned {
+        Ok(n) if !n.is_empty() => n,
+        Ok(_) => {
+            con.say("   No 2.4 GHz Wi-Fi network found around this computer: type its name.");
+            return ask_required(con, "Wi-Fi network name (2.4 GHz)", None);
+        }
+        Err(e) => {
+            con.say(&format!("   No Wi-Fi list ({e:#}): type its name."));
+            return ask_required(con, "Wi-Fi network name (2.4 GHz)", None);
+        }
+    };
+    // One line per network: name, signal and security, in columns. Names are shown
+    // with their control characters made harmless (a network can be named anything);
+    // the real name is what the display is given.
+    let shown: Vec<String> = networks.iter().map(|n| crate::picker::printable(&n.ssid)).collect();
+    let width = shown.iter().map(|s| s.chars().count()).max().unwrap_or(0);
+    let lines: Vec<String> = networks
+        .iter()
+        .zip(&shown)
+        .map(|(n, name)| {
+            format!(
+                "{name:<width$}  {:<9}{}",
+                signal_bars(n.signal),
+                match (n.security.as_str(), n.enterprise) {
+                    (_, true) => "  WPA Enterprise (not supported by the display's setup)".to_string(),
+                    ("", false) => "  open".to_string(),
+                    (s, false) => format!("  {s}"),
+                }
+            )
+        })
+        .collect();
+    // The display's setup takes a password only: WPA Enterprise networks are shown,
+    // but can't be picked
+    let refuse = |con: &mut dyn FnMut(&str), n: &crate::wifi::WifiNetwork| {
+        con(&format!(
+            "   {} uses WPA Enterprise, which the display's setup doesn't support: pick another.",
+            crate::picker::printable(&n.ssid)
+        ));
+    };
+    let first = networks.iter().position(|n| !n.enterprise);
+    let mut items = lines.clone();
+    items.push("Other network… (type its name)".to_string());
+    let mut start = first.unwrap_or(networks.len());
+    loop {
+        match con.pick(
+            "Wi-Fi network (2.4 GHz, the only ones the display joins):",
+            &items,
+            start,
+        )? {
+            None => break,
+            Some(i) => match networks.get(i) {
+                Some(n) if n.enterprise => {
+                    refuse(&mut |l| con.say(l), n);
+                    start = i;
+                }
+                Some(n) => return Ok(n.ssid.clone()),
+                None => return ask_required(con, "Wi-Fi network name (2.4 GHz)", None),
+            },
+        }
+    }
+    con.say("Wi-Fi networks around this computer (2.4 GHz, the only ones the display joins):");
+    for (i, line) in lines.iter().enumerate() {
+        con.say(&format!("  {:>2}. {line}", i + 1));
+    }
+    loop {
+        let answer = match first {
+            Some(f) => con.ask(&format!(
+                "Wi-Fi network: its number, or type a name [{}: {}]: ",
+                f + 1,
+                shown[f]
+            ))?,
+            None => con.ask("Wi-Fi network: type its name: ")?,
+        };
+        let answer = answer.trim();
+        if answer.is_empty() {
+            match first {
+                Some(f) => return Ok(networks[f].ssid.clone()),
+                None => continue,
+            }
+        }
+        match answer.parse::<usize>() {
+            Ok(i) if (1..=networks.len()).contains(&i) => {
+                let n = &networks[i - 1];
+                if n.enterprise {
+                    refuse(&mut |l| con.say(l), n);
+                    continue;
+                }
+                return Ok(n.ssid.clone());
+            }
+            // A number that isn't one of them, or text: the name itself
+            _ => return Ok(answer.to_string()),
+        }
+    }
+}
+
+/// Signal 0-100 as four bars and the percentage
+fn signal_bars(signal: u8) -> String {
+    let lit = match signal {
+        75.. => 4,
+        50.. => 3,
+        25.. => 2,
+        _ => 1,
+    };
+    format!("{}{} {signal}%", &"▂▄▆█"[..lit * 3], "·".repeat(4 - lit))
+}
+
 fn describe(f: &Found) -> String {
     let name = f.name.as_deref().unwrap_or("(no name)");
     let state = match f.advert {
@@ -429,7 +545,15 @@ pub(crate) async fn run(args: ProvisionArgs) -> Result<()> {
         {
             Some(poe) => NetworkPlan::Wired { poe },
             None => {
-                let ssid = ask_required(&mut con, "Wi-Fi network name (2.4 GHz)", None)?;
+                println!("📶 Looking for Wi-Fi networks around this computer...");
+                let scanned = {
+                    let _waiting = emdx_controller::log::wait_spinner(None);
+                    tokio::task::spawn_blocking(crate::wifi::scan)
+                        .await
+                        .map_err(anyhow::Error::from)
+                        .and_then(|r| r)
+                };
+                let ssid = ask_ssid(&mut con, scanned)?;
                 let password = con
                     .ask_secret("Wi-Fi password, hidden while you type [none: open network]: ")?;
                 NetworkPlan::Wifi { ssid, password }
@@ -662,4 +786,165 @@ async fn probe(address: &str, pin: &str) -> Result<()> {
     println!("🔌 Disconnecting (and removing the pairing)...");
     ble.into_link().close().await;
     result
+}
+
+#[cfg(test)]
+mod wifi_choice_tests {
+    use super::*;
+    use crate::wifi::WifiNetwork;
+    use std::collections::VecDeque;
+
+    /// Answers from a list; everything asked or said is kept
+    struct Script {
+        answers: VecDeque<&'static str>,
+        transcript: Vec<String>,
+    }
+
+    impl Console for Script {
+        fn ask(&mut self, question: &str) -> Result<String> {
+            self.transcript.push(question.to_string());
+            self.answers
+                .pop_front()
+                .map(str::to_string)
+                .context("ran out of answers")
+        }
+        fn say(&mut self, line: &str) {
+            self.transcript.push(line.to_string());
+        }
+    }
+
+    /// A console that picks with the arrow keys: the item at `index`
+    struct Picker {
+        index: usize,
+        answers: VecDeque<&'static str>,
+        shown: Vec<String>,
+    }
+
+    impl Console for Picker {
+        fn ask(&mut self, question: &str) -> Result<String> {
+            self.shown.push(question.to_string());
+            self.answers.pop_front().map(str::to_string).context("ran out of answers")
+        }
+        fn say(&mut self, line: &str) {
+            self.shown.push(line.to_string());
+        }
+        fn pick(&mut self, _title: &str, items: &[String], _selected: usize) -> Result<Option<usize>> {
+            self.shown.extend(items.iter().cloned());
+            Ok(Some(self.index))
+        }
+    }
+
+    #[test]
+    fn with_arrow_keys_a_network_or_another_one_is_picked() {
+        let mut con = Picker { index: 1, answers: VecDeque::new(), shown: Vec::new() };
+        assert_eq!(ask_ssid(&mut con, found()).unwrap(), "Guest");
+        assert_eq!(con.shown.len(), 4, "three networks and Other network…");
+        assert!(con.shown[3].starts_with("Other network"));
+        // Other network…: its name is typed
+        let mut con = Picker { index: 3, answers: ["Hidden"].into(), shown: Vec::new() };
+        assert_eq!(ask_ssid(&mut con, found()).unwrap(), "Hidden");
+    }
+
+    fn script(answers: &[&'static str]) -> Script {
+        Script {
+            answers: answers.iter().copied().collect(),
+            transcript: Vec::new(),
+        }
+    }
+
+    fn net(ssid: &str, signal: u8, security: &str) -> WifiNetwork {
+        WifiNetwork {
+            ssid: ssid.into(),
+            signal,
+            security: security.into(),
+            enterprise: false,
+        }
+    }
+
+    fn found() -> Result<Vec<WifiNetwork>> {
+        Ok(vec![net("Office", 80, "WPA2"), net("Guest", 40, ""), net("Lab", 10, "WPA3")])
+    }
+
+    #[test]
+    fn enter_takes_the_strongest_and_a_number_picks() {
+        let mut con = script(&[""]);
+        assert_eq!(ask_ssid(&mut con, found()).unwrap(), "Office");
+        assert!(con.transcript.iter().any(|l| l.contains("2. Guest") && l.contains("open")));
+        let mut con = script(&["3"]);
+        assert_eq!(ask_ssid(&mut con, found()).unwrap(), "Lab");
+    }
+
+    #[test]
+    fn anything_else_is_the_name_itself() {
+        let mut con = script(&["Hidden network"]);
+        assert_eq!(ask_ssid(&mut con, found()).unwrap(), "Hidden network");
+        // Not one of the numbers: a name made of digits
+        let mut con = script(&["42"]);
+        assert_eq!(ask_ssid(&mut con, found()).unwrap(), "42");
+    }
+
+    #[test]
+    fn without_a_scan_the_name_is_typed() {
+        let mut con = script(&["Office"]);
+        let refused = Err(anyhow::anyhow!("Scan Failed: Operation not permitted"));
+        assert_eq!(ask_ssid(&mut con, refused).unwrap(), "Office");
+        assert!(con.transcript.iter().any(|l| l.contains("No Wi-Fi list") && l.contains("not permitted")));
+
+        let mut con = script(&["", "Office"]);
+        assert_eq!(ask_ssid(&mut con, Ok(Vec::new())).unwrap(), "Office", "required: asked again");
+        assert!(con.transcript.iter().any(|l| l.contains("No 2.4 GHz Wi-Fi network found")));
+    }
+
+    #[test]
+    fn enterprise_networks_are_flagged_and_can_t_be_picked() {
+        let mut enterprise = net("Corp", 90, "WPA2");
+        enterprise.enterprise = true;
+        let found = || Ok(vec![enterprise.clone(), net("Office", 70, "WPA2")]);
+        let mut con = script(&["2"]);
+        assert_eq!(ask_ssid(&mut con, found()).unwrap(), "Office");
+        assert!(con.transcript.iter().any(|l| l.contains("Corp") && l.contains("not supported")));
+        // Its number is refused, asked again; Enter takes the first one that works
+        let mut con = script(&["1", ""]);
+        assert_eq!(ask_ssid(&mut con, found()).unwrap(), "Office");
+        assert!(con.transcript.iter().any(|l| l.contains("pick another")));
+        // With the arrow keys too
+        let mut picks = [0usize, 1].into_iter();
+        let mut con2 = Picker2 { picks: &mut picks, said: Vec::new() };
+        assert_eq!(ask_ssid(&mut con2, found()).unwrap(), "Office");
+        assert!(con2.said.iter().any(|l| l.contains("pick another")));
+    }
+
+    /// Picks with the arrow keys from a list of choices, in turn
+    struct Picker2<'a> {
+        picks: &'a mut dyn Iterator<Item = usize>,
+        said: Vec<String>,
+    }
+
+    impl Console for Picker2<'_> {
+        fn ask(&mut self, _question: &str) -> Result<String> {
+            bail!("not asked")
+        }
+        fn say(&mut self, line: &str) {
+            self.said.push(line.to_string());
+        }
+        fn pick(&mut self, _title: &str, _items: &[String], _selected: usize) -> Result<Option<usize>> {
+            Ok(self.picks.next())
+        }
+    }
+
+    #[test]
+    fn network_names_can_t_drive_the_terminal() {
+        let mut con = script(&["1"]);
+        let evil = net("Free\x1b[2JWi-Fi", 80, "WPA2");
+        // The real name goes to the display; what is shown is harmless
+        assert_eq!(ask_ssid(&mut con, Ok(vec![evil])).unwrap(), "Free\x1b[2JWi-Fi");
+        assert!(con.transcript.iter().all(|l| !l.contains('\x1b')));
+    }
+
+    #[test]
+    fn signal_shows_as_bars() {
+        assert_eq!(signal_bars(80), "▂▄▆█ 80%");
+        assert_eq!(signal_bars(30), "▂▄·· 30%");
+        assert_eq!(signal_bars(0), "▂··· 0%");
+    }
 }

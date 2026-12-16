@@ -1,5 +1,6 @@
 mod config;
 mod fanout;
+mod picker;
 #[cfg(feature = "ble")]
 mod provision;
 mod saved_slideshow;

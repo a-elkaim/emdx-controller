@@ -586,6 +586,7 @@ dependencies = [
  "dotenvy",
  "if-addrs",
  "image",
+ "libc",
  "rcgen",
  "reqwest",
  "rpassword",

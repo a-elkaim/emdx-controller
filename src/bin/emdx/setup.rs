@@ -22,28 +22,58 @@ pub(crate) trait Console {
     /// Ask a question and return the trimmed answer (error on end of input).
     fn ask(&mut self, question: &str) -> Result<String>;
     /// Ask for a secret without echoing it; the answer is kept as typed (not trimmed).
+    #[cfg_attr(not(feature = "ble"), allow(dead_code))] // only the Bluetooth setup
     fn ask_secret(&mut self, question: &str) -> Result<String> {
         self.ask(question)
     }
     fn say(&mut self, line: &str);
+    /// Pick one of `items` with the arrow keys, starting at `selected`. `None` when
+    /// this console can't (not a terminal): the caller asks another way.
+    #[cfg_attr(not(feature = "ble"), allow(dead_code))] // only the Bluetooth setup
+    fn pick(&mut self, _title: &str, _items: &[String], _selected: usize) -> Result<Option<usize>> {
+        Ok(None)
+    }
 }
 
 pub(crate) struct Terminal;
 
+/// Run `f`, which waits on the terminal, without holding up the async runtime's
+/// other work (when called from one of its threads)
+fn waiting_on_terminal<T>(f: impl FnOnce() -> T) -> T {
+    match tokio::runtime::Handle::try_current() {
+        Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(f)
+        }
+        _ => f(),
+    }
+}
+
+/// A question on the terminal: the trimmed answer (an error at the end of input)
+fn ask_line(question: &str) -> Result<String> {
+    use std::io::Write;
+    print!("{question}");
+    std::io::stdout().flush()?;
+    let mut line = String::new();
+    if std::io::stdin().read_line(&mut line)? == 0 {
+        bail!("setup cancelled (end of input)");
+    }
+    Ok(line.trim().to_string())
+}
+
 impl Console for Terminal {
     fn ask(&mut self, question: &str) -> Result<String> {
-        use std::io::Write;
-        print!("{question}");
-        std::io::stdout().flush()?;
-        let mut line = String::new();
-        if std::io::stdin().read_line(&mut line)? == 0 {
-            bail!("setup cancelled (end of input)");
-        }
-        Ok(line.trim().to_string())
+        waiting_on_terminal(|| ask_line(question))
     }
 
     fn ask_secret(&mut self, question: &str) -> Result<String> {
-        rpassword::prompt_password(question).context("reading the answer")
+        waiting_on_terminal(|| rpassword::prompt_password(question).context("reading the answer"))
+    }
+
+    fn pick(&mut self, title: &str, items: &[String], selected: usize) -> Result<Option<usize>> {
+        if !crate::picker::available() {
+            return Ok(None);
+        }
+        waiting_on_terminal(|| crate::picker::pick(title, items, selected).map(Some))
     }
 
     fn say(&mut self, line: &str) {
