@@ -4,6 +4,8 @@ What changed in each version of emdx-controller (`emdx`). The format follows [Ke
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-17
+
 ### Added
 
 - **Accounts for the web interface.** Optional: the page stays open until the first account exists, and on the computer running `emdx serve` offers to create an admin account when it opens (**Skip**, with **Don't ask me again**). Then a login is needed (with **Remember me** for 30 days, up to 20 sessions per account), and the server refuses every API call without a session.
@@ -72,6 +74,7 @@ What changed in each version of emdx-controller (`emdx`). The format follows [Ke
 
 First release: the `emdx` command line and the `emdx serve` web interface for EMDX e-paper displays: setup over Bluetooth, images, slideshows and schedules, thumbnails, display settings, sleep and wake, resets, for Linux on x86_64 and arm64.
 
-[Unreleased]: https://github.com/a-elkaim/emdx-controller/compare/v1.1.0...HEAD
+[Unreleased]: https://github.com/a-elkaim/emdx-controller/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/a-elkaim/emdx-controller/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/a-elkaim/emdx-controller/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/a-elkaim/emdx-controller/releases/tag/v1.0.0
