@@ -4,6 +4,8 @@ What changed in each version of emdx-controller (`emdx`). The format follows [Ke
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-17
+
 ### Added
 
 - **Windows support** (Windows 10/11, x86_64 and arm64), with release archives `emdx-<version>-x86_64-windows.zip` and `emdx-<version>-aarch64-windows.zip` (`emdx.exe`, needing no Visual C++ runtime). Everything works as on Linux:
@@ -11,21 +13,6 @@ What changed in each version of emdx-controller (`emdx`). The format follows [Ke
   - The arrow-key lists in the Windows console, and colours and spinners in the classic console too.
   - Settings in `%APPDATA%\emdx\`; `emdx serve` stops cleanly on Ctrl+C, Ctrl+Break, the window closing, log-off and shutdown.
   - `thumbnail --open` opens the default image viewer; MAC addresses are read from `arp -a`.
-
-### Changed
-
-- The release workflow also tests (with and without Bluetooth; clippy and the minimum Rust version on x86_64) and builds on Windows, x86_64 and arm64.
-- Tests listen on 127.0.0.1 only, so no firewall asks about the test programs.
-- The accounts file lock uses the standard library's file locks (`flock` on Linux, as before).
-
-### Fixed
-
-- Builds without Bluetooth (`--no-default-features`) no longer fail clippy over the arrow-key list, which only the Bluetooth setup uses.
-
-## [1.2.0] - 2026-12-17
-
-### Added
-
 - **Accounts for the web interface.** Optional: the page stays open until the first account exists, and on the computer running `emdx serve` offers to create an admin account when it opens (**Skip**, with **Don't ask me again**). Then a login is needed (with **Remember me** for 30 days, up to 20 sessions per account), and the server refuses every API call without a session.
 - **Two types of account.** Admins manage the displays (add, set up, edit, remove), the history and the accounts; regular users work with the displays already saved. The server enforces it (`403`). The last admin can't be demoted, and the last remaining account can't be removed from the web page (`emdx users remove` can).
 - **Admin panel** at `/admin`, a page with its categories: **Displays** (add, set up, the saved displays with EMDX Settings and Forget), **History** and **Accounts**. Clicking the top-left `emdx` header returns to the displays view.
@@ -38,8 +25,16 @@ What changed in each version of emdx-controller (`emdx`). The format follows [Ke
 ### Changed
 
 - **Web API hardening:** `/api/*` requests must match this computer's host names/addresses or `--allowed-host` (blocking DNS rebinding), and all state-changing requests require same-origin checks and `X-Requested-With: emdx` (blocking cross-site requests even without accounts). Login requests are size-limited (4 KB), attempts are counted per account and client address before password verification (up to 4 concurrent checks), and the first account can only be created directly from the server's computer.
-- The default thumbnails folder is created owner-only (`0700`).
-- The release workflow runs every test (on x86_64 and arm64, with and without Bluetooth), clippy and the minimum Rust version check before building anything; actions are pinned by commit SHA, release builds don't reuse the test cache, and write permissions are limited to the release job.
+- The default thumbnails folder is created owner-only (`0700`; on Windows the user profile's permissions keep it private).
+- The release workflow runs every test (on Linux and Windows, each on x86_64 and arm64, with and without Bluetooth), clippy and the minimum Rust version check before building anything; actions are pinned by commit SHA and run on Node.js 24, release builds don't reuse the test cache, and write permissions are limited to the release job.
+- Tests listen on 127.0.0.1 only, so no firewall asks about the test programs.
+- The accounts file lock uses the standard library's file locks (`flock` on Linux, as before).
+- A failed TLS handshake with a display (content server, thumbnail receiver) says whether it gave up before its first TLS message or after receiving this computer's certificate.
+- Files are checked out with LF line endings on every system (`.gitattributes`), Windows included.
+
+### Fixed
+
+- Builds without Bluetooth (`--no-default-features`) no longer fail clippy over the arrow-key list, which only the Bluetooth setup uses.
 
 ## [1.1.0] - 2026-12-16
 
