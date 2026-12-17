@@ -1,7 +1,9 @@
-# Builds and publishes a GitHub release when a version tag (v1.2.3) is pushed: tests and
-# a Linux binary for x86_64 and arm64, then the release page with each archive and its
-# checksum. Running it by hand (Actions → Release → Run workflow) only builds: the
-# archives are kept as the run's artifacts, nothing is published.
+# Builds and publishes a GitHub release when a version tag (v1.2.3) is pushed. First
+# every test runs, on x86_64 and arm64, with and without Bluetooth, plus clippy and
+# the minimum Rust version: nothing is built or published unless all of it passes.
+# Then a Linux binary for each architecture, and the release page with each archive
+# and its checksum. Running it by hand (Actions → Release → Run workflow) only tests
+# and builds: the archives are kept as the run's artifacts, nothing is published.
 name: Release
 
 on:
@@ -9,23 +11,23 @@ on:
     tags: ["v*"]
   workflow_dispatch:
 
+# Read-only by default: only the release job may write (create the release)
 permissions:
-  contents: write # to create the release and upload its files
+  contents: read
 
 jobs:
-  build:
+  test:
     strategy:
       fail-fast: true
       matrix:
         include:
-          # The oldest supported runners: the binaries then run on any Linux with glibc 2.35+
           - arch: x86_64
             runner: ubuntu-22.04
           - arch: aarch64
             runner: ubuntu-22.04-arm
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Check that the tag matches the version in Cargo.toml
         if: startsWith(github.ref, 'refs/tags/')
@@ -37,14 +39,25 @@ jobs:
           fi
 
       - name: Install the build dependencies (D-Bus, for Bluetooth setup)
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libdbus-1-dev pkg-config file
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libdbus-1-dev pkg-config
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: clippy
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
-      - name: Test
+      - name: Unit and integration tests (all features)
         run: cargo test --all-features --locked
+
+      - name: Unit and integration tests (without Bluetooth)
+        run: cargo test --no-default-features --locked
+
+      - name: Clippy, warnings are errors
+        if: matrix.arch == 'x86_64'
+        run: |
+          cargo clippy --all-features --all-targets --locked -- -D warnings
+          cargo clippy --no-default-features --all-targets --locked -- -D warnings
 
       # The oldest Rust the docs promise (rust-version in Cargo.toml) still builds it
       - name: Check the minimum Rust version
@@ -54,6 +67,28 @@ jobs:
           rustup toolchain install "$msrv" --profile minimal
           cargo +"$msrv" check --all-features --all-targets --locked
 
+  build:
+    needs: test
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          # The oldest supported runners: the binaries then run on any Linux with glibc 2.35+
+          - arch: x86_64
+            runner: ubuntu-22.04
+          - arch: aarch64
+            runner: ubuntu-22.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install the build dependencies (D-Bus, for Bluetooth setup)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libdbus-1-dev pkg-config file
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      # No build cache here: the release binaries are built from scratch, so nothing
+      # cached by another run can end up in them
       - name: Build
         run: cargo build --release --all-features --locked
 
@@ -62,14 +97,14 @@ jobs:
           version=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)
           name="emdx-${version}-${{ matrix.arch }}-linux"
           mkdir "$name"
-          cp target/release/emdx README.md "$name/"
+          cp target/release/emdx README.md CHANGELOG.md "$name/"
           cp -r docs "$name/docs"
           tar czf "$name.tar.gz" "$name"
           sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
           # The binary must be for the architecture in its name
           file "$name/emdx"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: emdx-${{ matrix.arch }}-linux
           path: |
@@ -79,15 +114,17 @@ jobs:
 
   release:
     if: startsWith(github.ref, 'refs/tags/')
-    needs: build
+    needs: [test, build]
     runs-on: ubuntu-22.04
+    permissions:
+      contents: write # to create the release and upload its files
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           merge-multiple: true
 
       - name: Publish the release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           name: emdx ${{ github.ref_name }}
           generate_release_notes: true
