@@ -33,8 +33,10 @@ This part is for programmers who want to dive into the code.
 | `src/bin/emdx/provision.rs` | `emdx setup` (first-time setup over Bluetooth, with the settings questions) |
 | `src/bin/emdx/settings.rs` | settings, factory reset, reset, pairing mode (shared with the web server) |
 | `src/bin/emdx/serve.rs`, `ui/` | `emdx serve`: JSON API under `/api`, and the UI (plain HTML, CSS, JavaScript) |
+| `src/bin/emdx/serve/access.rs` | the login check and the history recording (middleware), and `/api/login`, `/api/logout`, `/api/me`, `/api/history`, `/api/admin/settings` |
+| `src/bin/emdx/accounts.rs`, `history.rs` | web accounts (`users.json`, bcrypt, sessions, `emdx users`), and the history (`history.jsonl`, retention in `web.json`) |
 | `src/bin/emdx/saved_slideshow.rs` | the web editor's slideshows kept on disk per display, so they can be re-edited |
-| `src/bin/emdx/wifi.rs` | the Wi-Fi networks around this computer (for the setup form), via the `wifi_scan` crate, run in a child `emdx __wifi-scan` process so the library's own terminal output goes to the log |
+| `src/bin/emdx/wifi.rs` | the Wi-Fi networks around this computer (for the setup form and `emdx setup`), via the `wifi_scan` crate, run in a child `emdx __wifi-scan` process so the library's own terminal output goes to the log |
 | `src/bin/emdx/fanout.rs` | `--all`: run one action on every saved display concurrently |
 | `src/mdc.rs` | MDC protocol: TLS session, framing, every command, reply parsers |
 | `src/thumbnail.rs` | the `POST /device-thumbnail` receiver, the upload, where thumbnails are saved |

@@ -30,7 +30,7 @@ emdx setup lobby --pairing-pin 123456 --wired --ip 192.168.1.50/24 --gateway 192
 ```
 
 - **Network:** one of the phone app's three choices. The address comes from your router (DHCP), unless you give a fixed one (below).
-  - **Wi-Fi** (`--wifi`): the display only joins **2.4 GHz** networks.
+  - **Wi-Fi** (`--wifi`): the display only joins **2.4 GHz** networks. In interactive mode, `emdx` lists the 2.4 GHz networks around this computer, strongest first, with their signal and security, to pick with the arrow keys (↑/↓, Enter; Ctrl+C cancels); **Other network…**, last, is for typing a name (a hidden network). Outside a real terminal the list is numbered instead: Enter takes the first, a number picks one, anything else is taken as the name. On Linux the scan needs root or the `CAP_NET_ADMIN` capability (`sudo setcap cap_net_admin+ep $(command -v emdx)`); without it, or when nothing is found, `emdx` says why and asks for the name instead.
   - **Wired network data** (`--wired`): a compatible Ethernet dongle on the display's **data** USB port.
   - **Wired network power and data, PoE+** (`--poe-plus`): power and data over one Ethernet cable, through a compatible PoE+ dongle on the display's **power** USB port (the data USB port is then unavailable). The app only offers it when the display says it has PoE+; on one that doesn't, `emdx` stops right after the Bluetooth login, before changing anything.
 
@@ -220,10 +220,23 @@ emdx wake --mac aa:bb:cc:dd:ee:ff
 
 ## Environment and short names
 
-- `EMDX_DISPLAY`, `EMDX_CONFIG`, `EMDX_CONTENT_HTTP`, `EMDX_LOG`, `EMDX_LOG_FILE` (and `EMDX_PORT`, `EMDX_BIND`, `EMDX_WIFI_SCAN_EVERY` for `emdx serve`) do what their flags do.
+- `EMDX_DISPLAY`, `EMDX_CONFIG`, `EMDX_CONTENT_HTTP`, `EMDX_LOG`, `EMDX_LOG_FILE` (and `EMDX_PORT`, `EMDX_BIND`, `EMDX_WIFI_SCAN_EVERY`, `EMDX_ALLOWED_HOSTS`, `EMDX_SECURE_COOKIE` for `emdx serve`) do what their flags do.
 - `LOCAL_IP` sets the address of this computer that displays connect back to (like `--local-ip`), for a computer with several networks.
 - A `.env` file in the current directory is read at start, so any of these can be set there.
 - Short names: `enable-ble` for `pairing-mode`, `poe` for `poe-plus` (and `--poe` for `setup --poe-plus`), `defaults` for `reset all`.
+
+## Accounts of the web interface
+
+```bash
+emdx users add alice              # the first account is an admin; password asked twice, hidden
+emdx users add bob --admin        # another admin (or --password-stdin to read it from a pipe)
+emdx users list
+emdx users role bob user          # admin or user; there is always one admin
+emdx users passwd bob             # its open web sessions end
+emdx users remove bob
+```
+
+These accounts are for `emdx serve` only, and admins can manage them there too, from the **Admin panel**. Admins manage the displays, the history and the accounts; regular users work with the displays already saved. Once one exists, the web interface asks for a login, and its history records who did what (see [Web interface](web.md#accounts-and-history)). A running `emdx serve` picks the changes up at once. The command line itself never asks for one. They are kept in `users.json` next to the saved displays, readable by you only, with bcrypt password hashes (8 to 72 characters).
 
 ## Logs
 

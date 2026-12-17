@@ -62,8 +62,9 @@ Bluetooth setup needs BlueZ's experimental API turned on: see [Requirements](doc
 ## 5. Documentation
 
 - [How to compile](docs/build.md): requirements (Bluetooth / BlueZ), building, publishing a release, running the tests.
-- [Command line](docs/cli.md): setting up and adding displays, showing images, thumbnails, status, settings, managing and resetting displays, logs.
-- [Web interface](docs/web.md): the same features from `emdx serve`, with screenshots.
+- [Command line](docs/cli.md): setting up and adding displays, showing images, thumbnails, status, settings, managing and resetting displays, web accounts, logs.
+- [Web interface](docs/web.md): the same features from `emdx serve`, with screenshots; optional accounts, and a history of who did what.
+- [Changelog](CHANGELOG.md): what changed in each version.
 - [Development](docs/development.md): how it works (MDC, content, thumbnails, Bluetooth setup), code map, adding a display command, tests.
 
 ## 6. Disclaimer

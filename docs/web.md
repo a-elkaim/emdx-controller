@@ -5,17 +5,18 @@
 ```bash
 emdx serve                       # http://127.0.0.1:3001 (scans Wi-Fi every 2 min: --wifi-scan-every)
 emdx serve --port 8080 --bind 0.0.0.0    # expose on the network (or EMDX_PORT / EMDX_BIND / EMDX_WIFI_SCAN_EVERY)
+emdx serve --allowed-host emdx.example.com --secure-cookie   # behind an HTTPS reverse proxy (EMDX_ALLOWED_HOSTS / EMDX_SECURE_COOKIE)
 ```
 
-By default, `emdx serve` only listens on `127.0.0.1` (this computer). The web interface and its `/api` endpoints have **no login**: if you expose them on your network with `--bind 0.0.0.0` (or a specific interface address), anyone who can reach the port can control your displays, so use a firewall or reverse proxy on a shared network (`emdx serve` warns at start when it isn't bound to this computer only). The displays connect back to this computer, so your firewall must let them reach TCP ports **6869-6879**: the thumbnail receiver holds 6869 (it only takes uploads from the saved displays' addresses), and images, slideshows and schedules are served from the first free port of 6870-6879 while they are sent.
+By default, `emdx serve` only listens on `127.0.0.1` (this computer). Until you create an account (`emdx users add`, see [Accounts and history](#accounts-and-history)), the web interface and its `/api` endpoints have **no login**: if you expose them on your network with `--bind 0.0.0.0` (or a specific interface address), anyone who can reach the port can control your displays. With accounts, a login is needed, but it is plain HTTP: passwords cross the network unencrypted, so use an HTTPS reverse proxy on a shared network (`emdx serve` warns at start when it isn't bound to this computer only), passing `--allowed-host <name>` for the proxy's hostname and `--secure-cookie` so the session cookie is marked `Secure` (create an account with `emdx users add` before exposing `emdx serve` behind a proxy). API requests are only accepted for this computer's own host names and addresses plus any `--allowed-host` (blocking DNS rebinding), and state-changing requests require the `X-Requested-With: emdx` header and same-origin checks (blocking cross-site requests). The displays connect back to this computer, so your firewall must let them reach TCP ports **6869-6879**: the thumbnail receiver holds 6869 (it only takes uploads from the saved displays' addresses), and images, slideshows and schedules are served from the first free port of 6870-6879 while they are sent.
 
 ![The emdx web interface: the saved displays on the left, the selected display's actions and cards on the right](screenshots/web-overview.png)
 
-**About** (far right of the top bar) shows the version, the licence, a link to the project page and the disclaimer.
+**Admin panel** (top bar, admins only) opens a page of its own, `/admin`, with its categories on the left: **Displays** (add, set up, and the saved displays with their EMDX Settings and Forget), **History** (and how long it is kept) and **Accounts**; see [Accounts and history](#accounts-and-history). Clicking **← Displays** or the top-left **emdx** header goes back. **About** (far right of the top bar) shows the version, the licence, a link to the project page and the disclaimer.
 
 ## Set up a fresh display (new, or factory reset)
 
-**Set up a new display** (top right) opens the setup in five steps:
+**Set up a new display** (Admin panel → Displays) opens the setup in five steps:
 1. **The display:** (one setup at a time) scan Bluetooth and pick it (it must show its setup screen), enter the pairing PIN (under the QR code), and a display name, used both in emdx and on the display. A display emdx set up before is recognized from the scan and keeps its saved name; once set up, its earlier entry (same MAC or Bluetooth address) is replaced, so it is never saved twice.
 2. **Network:** **Wi-Fi** (pick from nearby 2.4 GHz networks scanned from this computer, with **Rescan** and **Other network…**, or enter the name directly when scanning isn't permitted, plus the password; 2.4 GHz only), **Wired network data** (an Ethernet dongle on the data USB port) or **Wired network power and data, PoE+** (a PoE+ dongle on the power USB port: power and data over one cable). **IP settings**: automatic (DHCP), or manual with a fixed IP address, subnet mask (`255.255.255.0` or `24`), gateway and DNS server (default: the gateway). On a display without PoE+, a PoE+ setup stops before changing anything.
 3. **Display settings:** orientation (landscape or portrait), sleep time, network standby and screen protection time, filled in with the ePaper app's defaults: portrait, 20 minutes, network standby off, 01:00.
@@ -33,7 +34,7 @@ By default, `emdx serve` only listens on `127.0.0.1` (this computer). The web in
 
 ## Add a display that is already set up (needs its display PIN)
 
-**Add an already set up display** (top right) searches your network as it opens and lists the displays that answer (marking ones already saved; **Search again** repeats it). Pick one to fill in its address and MAC, or type the IP address yourself, then give it a name and its display PIN. **Check the PIN with the display first** (ticked by default) connects to it before saving; **Make it the default display** makes it the one the command line uses. The MAC is read from the display when possible.
+**Add an already set up display** (Admin panel → Displays) searches your network as it opens and lists the displays that answer (marking ones already saved; **Search again** repeats it). Pick one to fill in its address and MAC, or type the IP address yourself, then give it a name and its display PIN. **Check the PIN with the display first** (ticked by default) connects to it before saving; **Make it the default display** makes it the one the command line uses. The MAC is read from the display when possible.
 
 > [!NOTE]
 > This needs the **display PIN**, the one chosen during the display's setup, not the temporary pairing PIN shown on a setup screen.
@@ -60,7 +61,7 @@ Every display card has a **"What is on the screen"** card: the last thumbnail th
 
 ```bash
 curl localhost:3001/api/displays/lobby/thumbnail      # newest one, or 404
-curl -X POST localhost:3001/api/displays/lobby/thumbnail   # ask, and wait up to 45 s
+curl -X POST -H 'X-Requested-With: emdx' localhost:3001/api/displays/lobby/thumbnail   # ask, and wait up to 45 s
 curl "localhost:3001/api/displays/lobby/thumbnail/image?file=SN123/thumbnail_x.jpg"
 ```
 
@@ -94,9 +95,26 @@ The list on the left shows the saved displays (the same as `emdx displays`). **E
 
 Resetting only the settings, erasing only the stored images and pairing mode are in the command line (`emdx reset settings`, `emdx empty-storage`, `emdx pairing-mode`) and in the API below, not in the page.
 
+## Accounts and history
+
+Without any account, the page is open as above, everyone counts as an admin, and on the computer running `emdx serve` (direct loopback, not proxied) the page offers to **set up an admin account** when it opens: a user name and password (twice) create the first account, an admin, and log you in. **Skip** asks again next time, unless **Don't ask me again** is ticked (remembered by that browser); the **Admin panel** offers it again later. From another machine on the network, the first account can't be claimed through the web—create it locally or with `emdx users add <name>`.
+
+Once an account exists, there are two types:
+
+- **Admins** do everything, and have the **Admin panel** (top bar), a page at `/admin` with three categories, each at its own address (`/admin#history`, …): **Displays** (**Add an already set up display**, **Set up a new display**, and the saved displays with **EMDX Settings…** and **Forget…**), **History** (with how long it is kept) and **Accounts**.
+- **Regular users** work with the displays already saved: images, slideshows, schedules, display settings, Wake and Sleep, Identify, thumbnails, Reset to default settings, Change PIN. They don't see the Admin panel (opening `/admin` says it is for admins) or **EMDX Settings** (nor **Forget**), and the server refuses them (`403`) adding, setting up, editing or removing displays, pairing mode, setting a display on Wi-Fi up again with PoE+, the history and the accounts, even through the API; those refusals are recorded in the history.
+
+How it works:
+
+- **Log in:** the page asks for a user name and password before anything else, and the API answers `401` (`"reason": "login"`) without a session. The session is a cookie (`HttpOnly`, `SameSite=Strict`, plus `Secure` with `--secure-cookie`). Without **Remember me** it ends when the browser closes, after 12 hours without use, and when `emdx serve` restarts. With **Remember me** ticked, it lasts **30 days** from its last use, across browser and server restarts: such sessions are kept in `sessions.json` next to the saved displays (readable by you only; only a SHA-256 fingerprint of each session key is stored, not the key). Each account keeps at most 20 open sessions (the oldest ends when a new one opens). Either way it ends on **Log out** (top right), and when the account is removed or its password changed. After 5 wrong passwords in 5 minutes from a client address, that client is refused logins for that account for 5 minutes.
+- **Accounts** (Admin panel → Accounts): add one (user name, password of 8 to 72 characters, type), change an account's type, give it a new password (its sessions end), or remove it. There is always an admin: the last one can't be made a regular user, and the last remaining account can't be removed from the web page (to turn logins back off, run `emdx users remove <name>` on the computer running `emdx serve`). The same management is available from the command line with `emdx users` (see [the command line](cli.md#accounts-of-the-web-interface)).
+- **History** (Admin panel → History): every change made in the web interface, newest first, for every display or one of them: when, who, which display, what was asked and whether it worked (with the error when it didn't). Sends, settings, setups, resets, PIN changes, saved details, accounts, logins and logouts are all recorded; reads are not, and neither is anything done with the command line. The values of PIN and password fields are never recorded. Without accounts the history is kept too, without the user. It is kept **two weeks** unless an admin changes it (at the top of Admin panel → History) (1 to 365 days; older entries are removed within the hour).
+
+All of it is kept next to the saved displays, readable by you only: `users.json` (accounts), `history.jsonl` (the history, one entry per line; past 5 MB it moves to `history.jsonl.1`) and `web.json` (the retention). The command line still tells a running `emdx serve` what it sent (to show it at once) with a key from `serve.url`, not with an account.
+
 ## JSON API
 
-The page uses a JSON API under `/api`, which scripts can use too (same lack of login: see the top of this page). `{name}` is a saved display's name. Errors come back as `{"error": "…"}` with an HTTP status; a request still running for a display that gets removed ends with `410 Gone` (`"reason": "removed"`).
+The page uses a JSON API under `/api`, which scripts can use too (once accounts exist, log in first to get a session cookie; see the top of this page). Every non-`GET`/`HEAD` request must send the `X-Requested-With: emdx` header, and the `Host` header must match this computer or `--allowed-host`. `{name}` is a saved display's name. Errors come back as `{"error": "…"}` with an HTTP status; a request still running for a display that gets removed ends with `410 Gone` (`"reason": "removed"`).
 
 | Route | What it does |
 | --- | --- |
@@ -123,5 +141,10 @@ The page uses a JSON API under `/api`, which scripts can use too (same lack of l
 | `GET /api/discover` | displays answering on the network |
 | `GET /api/features` | version, licence, project page, and whether Bluetooth setup is built in |
 | `GET /api/wifi`, `POST /api/wifi/scan` | Wi-Fi networks around this computer; scan again |
+| `POST /api/login`, `/api/logout`; `GET /api/me` | `{user, password, remember?}` opens a session (cookie); who is logged in (`accounts`, `user`, `admin`, `historyDays`, `canCreateFirst`) |
+| `GET /api/history` | the history, newest first (`display`, `limit`: 200 by default, at most 2000) |
+| `GET`, `PUT /api/admin/settings` | admins: `historyDays` (1 to 365), and the accounts |
+| `POST /api/admin/first-account` | while no account exists, from this computer only: `{user, password}` creates the first one, an admin, and logs it in |
+| `POST /api/admin/accounts`; `PATCH`, `DELETE /api/admin/accounts/{name}` | admins: add (`{user, password, admin}`), change (`{admin}` and/or `{password}`) or remove an account |
 | `GET /api/events` | server-sent events: `displays` (the saved list changed, here or from the command line: the settings file is checked every 2 seconds), `sent` (an image was just sent to a display), `thumbnail` (one was received), `wifi` (new scan) |
 | `GET /api/ble/scan`, `POST /api/ble/provision` | Bluetooth scan and setup (only when built with Bluetooth) |
