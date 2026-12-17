@@ -589,6 +589,7 @@ dependencies = [
  "libc",
  "rcgen",
  "reqwest",
+ "ring",
  "rpassword",
  "rustls",
  "serde",

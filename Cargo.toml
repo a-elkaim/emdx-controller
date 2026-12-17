@@ -32,6 +32,8 @@ rcgen = "0.13"
 rpassword = "7"
 # The terminal in raw mode, for the arrow-key picker (already in the build)
 libc = "0.2"
+# SHA-256 of remembered sessions' keys (already in the build through rustls)
+ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }

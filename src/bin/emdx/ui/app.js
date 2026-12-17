@@ -18,7 +18,8 @@ const state = {
 
 async function api(method, path, body) {
   // Always the display's current state, never a copy kept by the browser
-  const opts = { method, headers: {}, cache: "no-store" };
+  // X-Requested-With: the server only takes changes carrying it (other sites can't)
+  const opts = { method, headers: { "X-Requested-With": "emdx" }, cache: "no-store" };
   if (body instanceof FormData) opts.body = body;
   else if (body !== undefined) {
     opts.headers["Content-Type"] = "application/json";
@@ -29,9 +30,309 @@ async function api(method, path, body) {
   if (!res.ok) {
     const err = new Error(data.error || `${res.status} ${res.statusText}`);
     err.reason = data.reason; // "blocked", "wrong-pin": reachable, but refusing the PIN
+    // The session ended (logged out elsewhere, password changed, server restarted)
+    if (res.status === 401 && data.reason === "login" && path !== "/api/login") showLogin();
     throw err;
   }
   return data;
+}
+
+// ─── Accounts and history ────────────────────────────────────────────────────
+
+/** Once accounts exist (`emdx users add`), nothing works without a login */
+function showLogin() {
+  const dlg = $("#dlg-login"), form = $("#form-login"), err = $(".form-error", form);
+  if (dlg.open) return;
+  form.reset();
+  err.hidden = true;
+  // No way around it: Escape doesn't close it
+  dlg.oncancel = (e) => e.preventDefault();
+  form.onsubmit = async (e) => {
+    e.preventDefault();
+    const f = new FormData(form);
+    try {
+      await api("POST", "/api/login", {
+        user: f.get("user").trim(), password: f.get("password"), remember: f.get("remember") === "on",
+      });
+      location.reload();
+    } catch (ex) {
+      err.textContent = ex.message;
+      err.hidden = false;
+      form.elements.password.value = "";
+      form.elements.password.focus();
+    }
+  };
+  dlg.showModal();
+}
+
+/** Who is logged in, and the buttons only an admin (or anyone, without accounts) gets */
+/** Admins (and everyone while there are no accounts) manage displays; others use them */
+function isAdmin() { return state.me?.admin !== false; }
+
+function showMe(me) {
+  state.me = me;
+  $("#btn-admin").hidden = !me.admin || ADMIN_PAGE;
+  $("#btn-displays").hidden = !ADMIN_PAGE;
+  $("#btn-logout").hidden = !me.user;
+  $("#btn-logout").title = me.user ? `Logged in as ${me.user}` : "";
+}
+
+const SKIP_ADMIN_INVITE = "emdx.skipAdminInvite";
+
+/**
+ * No account yet: invite to create the first one (an admin), right here. Skipping
+ * asks again next time, unless "Don't ask me again" is ticked (this browser).
+ */
+function openAdminInvite() {
+  const dlg = $("#dlg-invite"), form = $("#form-invite"), err = $(".form-error", form);
+  form.reset();
+  err.hidden = true;
+  $("#invite-skip").onclick = () => {
+    if (form.elements.never.checked) localStorageSet(SKIP_ADMIN_INVITE, "1");
+    dlg.close();
+  };
+  form.onsubmit = async (e) => {
+    e.preventDefault();
+    const f = new FormData(form);
+    const user = f.get("user").trim(), password = f.get("password");
+    const problem = !user ? "Enter a user name."
+      : password.length < 8 ? "The password needs at least 8 characters."
+      : password !== f.get("again") ? "The two passwords differ." : null;
+    if (problem) { err.textContent = problem; err.hidden = false; return; }
+    try {
+      await api("POST", "/api/admin/first-account", { user, password });
+      // Logged in already: the page now runs with the account
+      location.reload();
+    } catch (ex) {
+      err.textContent = ex.message;
+      err.hidden = false;
+    }
+  };
+  dlg.showModal();
+}
+
+$("#btn-logout").onclick = async () => {
+  try { await api("POST", "/api/logout"); } catch { /* gone already */ }
+  location.reload();
+};
+
+// ─── Admin panel (/admin) ────────────────────────────────────────────────────
+
+/** Whether this is the admin panel page (`/admin`) rather than the displays */
+const ADMIN_PAGE = location.pathname.replace(/\/+$/, "") === "/admin";
+
+/** The admin panel's categories: `/admin#<id>` */
+const ADMIN_SECTIONS = [
+  ["displays", "Displays", "Add, set up and manage the saved displays"],
+  ["history", "History", "Who did what, and how long it is kept"],
+  ["accounts", "Accounts", "Admins and regular users"],
+];
+
+/** Show the admin panel instead of the displays, at the category in the address */
+async function renderAdmin() {
+  const id = ADMIN_SECTIONS.some(([s]) => `#${s}` === location.hash) ? location.hash.slice(1) : "displays";
+  $("#admin-nav").innerHTML = ADMIN_SECTIONS.map(([s, title, hint]) =>
+    `<li><a href="#${s}" class="admin-nav-item ${s === id ? "active" : ""}">
+      <span class="n">${esc(title)}</span><span class="h">${esc(hint)}</span></a></li>`).join("");
+  const box = $("#admin-content");
+  if (!isAdmin()) {
+    box.innerHTML = `<h2>Admins only</h2><p class="muted">The admin panel is for admins.
+      <a href="/">Back to the displays</a>.</p>`;
+    return;
+  }
+  const [, title, hint] = ADMIN_SECTIONS.find(([s]) => s === id);
+  box.innerHTML = `<header class="admin-head"><h2>${esc(title)}</h2><p class="muted">${esc(hint)}</p></header>
+    <div id="admin-section"></div>`;
+  const section = $("#admin-section");
+  try {
+    await { displays: adminDisplays, history: adminHistory, accounts: adminAccounts }[id](section);
+  } catch (ex) {
+    section.innerHTML = `<p class="form-error">${esc(ex.message)}</p>`;
+  }
+}
+
+/** The saved displays: add one, set one up, their EMDX Settings and Forget */
+async function adminDisplays(box) {
+  box.innerHTML = `
+    <div class="actions left">
+      <button type="button" class="btn" id="ad-add" title="A display that is already set up and on your network">Add an already set up display</button>
+      <button type="button" class="btn accent" id="ad-provision" ${state.bluetooth ? "" : "hidden"}>Set up a new display</button>
+    </div>
+    <table class="admin-table">
+      <thead><tr><th>Name</th><th>Address</th><th>MAC</th><th></th></tr></thead>
+      <tbody>${state.displays.length ? state.displays.map((d) => `<tr data-name="${esc(d.name)}">
+        <td><strong>${esc(d.name)}</strong>${d.default ? ' <span class="badge">default</span>' : ""}</td>
+        <td class="mono">${esc(d.host)}</td>
+        <td class="mono">${esc(d.mac || "—")}</td>
+        <td class="ops"><button type="button" class="btn small" data-op="edit">EMDX Settings…</button>
+          <button type="button" class="btn small danger" data-op="forget">Forget…</button></td>
+      </tr>`).join("") : `<tr><td colspan="4" class="muted">No display saved yet.</td></tr>`}</tbody>
+    </table>`;
+  $("#ad-add").onclick = () => openAdd();
+  $("#ad-provision").onclick = () => openProvision();
+  $$("tr[data-name]", box).forEach((tr) => {
+    const d = display(tr.dataset.name);
+    $("[data-op=edit]", tr).onclick = () => openNetwork(d);
+    $("[data-op=forget]", tr).onclick = () => {
+      // A factory reset needs it to answer: read it while the dialog is open
+      if (!state.status[d.name]) refreshStatus(d.name);
+      openForget(d);
+    };
+  });
+}
+
+/** Who did what, newest first, for every display or one */
+async function adminHistory(box) {
+  const panel = await api("GET", "/api/admin/settings");
+  let keep = panel.historyDays;
+  box.innerHTML = `
+    <form id="form-retention" class="admin-form retention">
+      <label class="unit-field">Keep the history for
+        <input name="historyDays" type="number" min="1" max="${panel.maxHistoryDays}" value="${keep}" required>
+        days</label>
+      <button type="submit" class="btn small accent">Save</button>
+      <p class="muted small">${panel.defaultHistoryDays} days (two weeks) unless changed, 1 to ${panel.maxHistoryDays}.
+        Older entries are removed within the hour.</p>
+      <p class="form-error" hidden></p>
+    </form>
+    <p class="muted small">${state.me?.accounts
+      ? "Every change made in this web interface, with who made it. The command line keeps none."
+      : "Every change made in this web interface. There are no accounts, so who made it isn't known."}</p>
+    <label class="inline">Display <select id="history-display"><option value="">All displays</option>
+      ${state.displays.map((d) => `<option value="${esc(d.name)}">${esc(d.name)}</option>`).join("")}</select></label>
+    <div class="history-scroll">
+      <table class="history">
+        <thead><tr><th>When</th><th>Who</th><th>Display</th><th>What</th><th>Result</th></tr></thead>
+        <tbody id="history-rows"></tbody>
+      </table>
+    </div>`;
+  const select = $("#history-display"), rows = $("#history-rows");
+  const load = async () => {
+    rows.innerHTML = `<tr><td colspan="5" class="muted">Loading…</td></tr>`;
+    try {
+      const q = select.value ? `?display=${enc(select.value)}&limit=500` : "?limit=500";
+      const { entries } = await api("GET", `/api/history${q}`);
+      rows.innerHTML = entries.length ? entries.map((e) => {
+        const details = e.details && typeof e.details === "object"
+          ? Object.entries(e.details).filter(([, v]) => v !== null && v !== "")
+            .map(([k, v]) => `${k}: ${typeof v === "object" ? JSON.stringify(v) : v}`).join(" · ")
+          : "";
+        return `<tr>
+          <td class="when">${esc(new Date(e.at).toLocaleString())}</td>
+          <td>${esc(e.user ?? "—")}</td>
+          <td>${esc(e.display ?? "")}</td>
+          <td>${esc(e.action)}${details ? `<div class="details">${esc(details)}</div>` : ""}</td>
+          <td>${e.ok ? "✓" : `<span class="bad">✗ ${esc(e.error || "failed")}</span>`}</td>
+        </tr>`;
+      }).join("") : `<tr><td colspan="5" class="muted">Nothing recorded${keep ? ` in the last ${keep} days` : ""}.</td></tr>`;
+    } catch (ex) {
+      rows.innerHTML = `<tr><td colspan="5" class="bad">${esc(ex.message)}</td></tr>`;
+    }
+  };
+  select.onchange = load;
+  const form = $("#form-retention"), err = $(".form-error", form);
+  form.onsubmit = async (e) => {
+    e.preventDefault();
+    err.hidden = true;
+    try {
+      const days = Number(form.elements.historyDays.value);
+      toast((await api("PUT", "/api/admin/settings", { historyDays: days })).message);
+      keep = days;
+      if (state.me) state.me.historyDays = days;
+    } catch (ex) {
+      err.textContent = ex.message;
+      err.hidden = false;
+    }
+  };
+  await load();
+}
+
+/** The accounts: type, new password, removal; and adding one */
+async function adminAccounts(box) {
+  let panel = await api("GET", "/api/admin/settings");
+  box.innerHTML = `
+    <p class="muted small">Admins manage the displays, the history and the accounts; regular users work
+      with the displays already saved. There is always an admin. On the computer running
+      <code>emdx serve</code>, <code>emdx users</code> does the same.</p>
+    <table class="admin-table accounts"><tbody id="admin-accounts"></tbody></table>
+    <form id="form-account" class="stack admin-form">
+      <h3>Add an account</h3>
+      <div class="row3">
+        <label>User name <input name="user" required autocomplete="off" autocapitalize="off" pattern="[A-Za-z0-9._@\-]{1,32}"></label>
+        <label>Password <input name="password" type="password" required minlength="8" maxlength="72" autocomplete="new-password"></label>
+        <label>Type <select name="admin"><option value="false">Regular user</option><option value="true">Admin</option></select></label>
+      </div>
+      <p class="form-error" hidden></p>
+      <div class="actions left"><button type="submit" class="btn accent">Add the account</button></div>
+    </form>`;
+  renderAccounts(panel.accounts);
+  const add = $("#form-account"), err = $(".form-error", add);
+  add.onsubmit = async (e) => {
+    e.preventDefault();
+    err.hidden = true;
+    const f = new FormData(add);
+    const body = { user: f.get("user").trim(), password: f.get("password"), admin: f.get("admin") === "true" };
+    try {
+      // No account yet: this one is the first (always an admin), logged in at once
+      if (!panel.accounts.length) { await api("POST", "/api/admin/first-account", body); location.reload(); return; }
+      toast((await api("POST", "/api/admin/accounts", body)).message);
+      add.reset();
+      panel = await api("GET", "/api/admin/settings");
+      renderAccounts(panel.accounts);
+    } catch (ex) {
+      err.textContent = ex.message;
+      err.hidden = false;
+    }
+  };
+}
+
+/** The accounts table: type, new password, removal */
+function renderAccounts(accounts) {
+  const body = $("#admin-accounts");
+  if (!accounts.length) {
+    body.innerHTML = `<tr><td class="muted">None: this web interface needs no login, and everyone can
+      use the admin panel. The first account is an admin, and you are logged in with it; it can only be
+      added on the computer running <code>emdx serve</code> (or with <code>emdx users add</code> there).</td></tr>`;
+    return;
+  }
+  const me = state.me?.user;
+  body.innerHTML = accounts.map((a) => `<tr data-name="${esc(a.name)}">
+      <td><strong>${esc(a.name)}</strong>${a.name === me ? ' <span class="muted">(you)</span>' : ""}
+        <div class="muted small">since ${esc(new Date(a.created).toLocaleDateString())}</div></td>
+      <td><select data-op="role"><option value="false" ${a.admin ? "" : "selected"}>Regular user</option>
+        <option value="true" ${a.admin ? "selected" : ""}>Admin</option></select></td>
+      <td class="ops"><button type="button" class="btn small" data-op="password">New password…</button>
+        <button type="button" class="btn small danger" data-op="remove">Remove</button></td>
+    </tr>`).join("");
+  const refresh = async () => renderAccounts((await api("GET", "/api/admin/settings")).accounts);
+  $$("tr[data-name]", body).forEach((tr) => {
+    const name = tr.dataset.name, path = `/api/admin/accounts/${enc(name)}`;
+    const role = $("[data-op=role]", tr);
+    role.onchange = async () => {
+      try {
+        toast((await api("PATCH", path, { admin: role.value === "true" })).message);
+        // Your own type: the page follows it
+        if (name === me) { location.reload(); return; }
+      } catch (e) { toast(e.message, "error"); }
+      refresh().catch(() => {});
+    };
+    $("[data-op=password]", tr).onclick = async () => {
+      const password = prompt(`New password for ${name} (at least 8 characters). Its open sessions end.`);
+      if (password === null) return;
+      try {
+        toast((await api("PATCH", path, { password })).message);
+        if (name === me) location.reload();
+      } catch (e) { toast(e.message, "error"); }
+    };
+    $("[data-op=remove]", tr).onclick = async () => {
+      if (!(await confirmDialog(`Remove ${name}?`, `${name} can't log in any more, and its open sessions end.`, "Remove"))) return;
+      try {
+        toast((await api("DELETE", path)).message);
+        if (name === me) { location.reload(); return; }
+      } catch (e) { toast(e.message, "error"); }
+      refresh().catch(() => {});
+    };
+  });
 }
 
 function toast(msg, kind = "") {
@@ -118,6 +419,8 @@ function confirmDialog(title, text, okLabel = "Confirm") {
 
 async function loadDisplays(select) {
   state.displays = await api("GET", "/api/displays");
+  // The admin panel shows them in its own way
+  if (ADMIN_PAGE) { renderAdmin(); return; }
   const names = state.displays.map((d) => d.name);
   let pick = select ?? state.selected ?? localStorageGet("emdx.selected");
   if (!names.includes(pick)) pick = (state.displays.find((d) => d.default) || state.displays[0] || {}).name ?? null;
@@ -140,6 +443,9 @@ function renderList() {
     })
     .join("");
   $("#empty-list").hidden = state.displays.length > 0;
+  $("#empty-list").textContent = isAdmin()
+    ? "No display saved yet. Add one from the Admin panel: set it up over Bluetooth, find it on the network, or add it by address."
+    : "No display saved yet: an admin adds them.";
   $$(".display-item", ul).forEach((li) => {
     li.onclick = () => selectDisplay(li.dataset.name);
     li.onkeydown = (e) => { if (e.key === "Enter") selectDisplay(li.dataset.name); };
@@ -310,7 +616,7 @@ function renderDetail() {
         <button class="btn" id="a-wake" ${d.mac ? "title='Wake-on-LAN: wakes it on Wi-Fi in sleep mode; not in deep sleep mode, nor on the wired network (power button only there)'" : "disabled title='No MAC address saved'"}>Wake</button>
         <button class="btn" id="a-sleep" title="Sleep now, like the app's Sleep (no setting is changed)">Sleep</button>
         <button class="btn" id="a-identify" title="Show this display's name and details on it">Identify</button>
-        <button class="btn" id="a-network" title="Name, IP address, PIN and MAC address emdx uses to reach it">EMDX Settings</button>
+        ${isAdmin() ? `<button class="btn" id="a-network" title="Name, IP address, PIN and MAC address emdx uses to reach it">EMDX Settings</button>` : ""}
       </div>
     </div>
 
@@ -452,7 +758,7 @@ function wireDetail(d) {
   }
 
   // How emdx reaches it, in a dialog
-  $("#a-network").onclick = () => openNetwork(d);
+  if ($("#a-network")) $("#a-network").onclick = () => openNetwork(d);
 
   // What the display is showing
   $("#t-ask").onclick = () => askThumb(d.name);
@@ -494,13 +800,15 @@ function renderStatusParts() {
         <strong>Refresh status</strong>. If it is in <strong>deep sleep</strong>, only its
         <strong>power button</strong> wakes it.`;
   // Reachable but refusing the PIN: waking it won't help, and each try counts
+  // The saved PIN is fixed in EMDX Settings, which only admins have
+  const fixPin = isAdmin() ? "in <strong>EMDX Settings</strong>" : "by an admin";
   const refused = {
     blocked: `${esc(d.name)} answers, but refuses logins after too many wrong PINs. Wait a few
       minutes before <strong>Refresh status</strong>: every try with a wrong PIN counts again.
-      Check the saved PIN in <strong>EMDX Settings</strong> first.`,
-    "wrong-pin": `${esc(d.name)} answers, but refuses the saved PIN. Fix it in
-      <strong>EMDX Settings</strong>, then <strong>Refresh status</strong>; after about 5 wrong
-      PINs the display blocks logins for a while.`,
+      Have the saved PIN checked ${fixPin} first.`,
+    "wrong-pin": `${esc(d.name)} answers, but refuses the saved PIN: it has to be fixed ${fixPin},
+      then <strong>Refresh status</strong>; after about 5 wrong PINs the display blocks logins
+      for a while.`,
   }[s.reason];
   $("#d-notice").innerHTML = !s.error ? ""
     : refused ? `<div class="notice warn">${refused}</div>`
@@ -622,6 +930,10 @@ function renderStatusParts() {
       // app, put the display in pairing mode first, then open the setup for it.
       if (key === "poePlus" && value === true && s.settings.network === "wifi") {
         el.checked = false;
+        if (!isAdmin()) {
+          toast("On Wi-Fi, PoE+ needs the display set up again: ask an admin.", "error");
+          return;
+        }
         if (!state.bluetooth) {
           toast("PoE+ needs a new setup over Bluetooth, and this emdx was built without it: use `emdx poe-plus on` on a computer with Bluetooth.");
           return;
@@ -631,7 +943,7 @@ function renderStatusParts() {
           "It is on Wi-Fi, and PoE+ needs the wired network: it is put in pairing mode and set up again over Bluetooth with PoE+, like the ePaper app does. Its name, display PIN, settings and what it shows stay as they are. First plug the PoE+ dongle into its power USB port, and the dongle's Ethernet cable into a PoE+ switch or injector.",
           "It's plugged in: set it up",
         ))) return;
-        await runSetup(d.name, () => fetch(`${base}/poe-plus-setup`, { method: "POST" }));
+        await runSetup(d.name, () => fetch(`${base}/poe-plus-setup`, { method: "POST", headers: { "X-Requested-With": "emdx" } }));
         return;
       }
       // PoE+ off over the wired network: it may lose its connection (the app doesn't ask)
@@ -1576,7 +1888,7 @@ function openForget(d) {
       delete state.status[d.name];
       state.selected = null;
       await loadDisplays();
-    } catch { /* toasted */ }
+    } catch (e) { toast(e.message, "error"); }
   };
   dlg.showModal();
 }
@@ -1668,6 +1980,92 @@ function openProvision() {
   scanWifi();
 }
 
+/**
+ * Signal strength as a Wi-Fi icon: a dot and three arcs, lit from the inside out
+ * (1 to 4 parts), coloured by strength
+ */
+function signalIcon(signal) {
+  const lit = signal >= 75 ? 4 : signal >= 50 ? 3 : signal >= 25 ? 2 : 1;
+  const level = lit >= 3 ? "good" : lit === 2 ? "fair" : "weak";
+  const part = (i, d) => `<path d="${d}" class="${i < lit ? "on" : "off"}"/>`;
+  return `<svg class="signal ${level}" viewBox="0 0 24 20" aria-hidden="true">
+    ${part(0, "M10 16.5a2 2 0 1 0 4 0a2 2 0 1 0 -4 0")}
+    ${part(1, "M7.8 12.6a6 6 0 0 1 8.4 0l-1.5 1.5a3.9 3.9 0 0 0 -5.4 0z")}
+    ${part(2, "M4.6 9.4a10.5 10.5 0 0 1 14.8 0l-1.5 1.5a8.4 8.4 0 0 0 -11.8 0z")}
+    ${part(3, "M1.4 6.2a15 15 0 0 1 21.2 0l-1.5 1.5a12.9 12.9 0 0 0 -18.2 0z")}
+  </svg>`;
+}
+
+const LOCK_ICON = `<svg class="lock" viewBox="0 0 16 16" aria-hidden="true"><path d="M5 7V5a3 3 0 0 1 6 0v2h.5A1.5 1.5 0 0 1 13 8.5v5A1.5 1.5 0 0 1 11.5 15h-7A1.5 1.5 0 0 1 3 13.5v-5A1.5 1.5 0 0 1 4.5 7zm1.5 0h3V5a1.5 1.5 0 0 0-3 0z"/></svg>`;
+
+/**
+ * The Wi-Fi list, drawn: a native dropdown can't show the signal icon. The hidden
+ * <select> stays the value (the setup reads it, and its "change" event runs), and
+ * this follows it whenever it is refilled or disabled (scanning).
+ */
+function wifiCombo(select, networks) {
+  let combo = select.nextElementSibling?.classList.contains("wifi-combo") ? select.nextElementSibling : null;
+  if (!combo) {
+    combo = document.createElement("div");
+    combo.className = "wifi-combo";
+    combo.innerHTML = `<button type="button" class="wifi-trigger" aria-haspopup="listbox" aria-expanded="false"></button>
+      <ul class="wifi-options" role="listbox" hidden></ul>`;
+    select.after(combo);
+    select.classList.add("visually-hidden");
+    select.tabIndex = -1;
+    const trigger = $(".wifi-trigger", combo), list = $(".wifi-options", combo);
+    const items = () => $$("li[role=option]:not([aria-disabled=true])", list);
+    const close = () => { list.hidden = true; trigger.setAttribute("aria-expanded", "false"); };
+    const open = () => {
+      if (select.disabled) return;
+      list.hidden = false;
+      trigger.setAttribute("aria-expanded", "true");
+      (list.querySelector("[aria-selected=true]") || items()[0])?.focus();
+    };
+    const choose = (li) => {
+      select.value = li.dataset.value;
+      select.dispatchEvent(new Event("change"));
+      close();
+      trigger.focus();
+    };
+    trigger.onclick = () => (list.hidden ? open() : close());
+    trigger.onkeydown = (e) => { if (["ArrowDown", "ArrowUp"].includes(e.key)) { e.preventDefault(); open(); } };
+    list.onclick = (e) => { const li = e.target.closest("li[role=option]"); if (li && li.getAttribute("aria-disabled") !== "true") choose(li); };
+    list.onkeydown = (e) => {
+      const all = items(), i = all.indexOf(document.activeElement);
+      if (e.key === "ArrowDown") { e.preventDefault(); all[Math.min(i + 1, all.length - 1)]?.focus(); }
+      else if (e.key === "ArrowUp") { e.preventDefault(); all[Math.max(i - 1, 0)]?.focus(); }
+      else if (e.key === "Home") { e.preventDefault(); all[0]?.focus(); }
+      else if (e.key === "End") { e.preventDefault(); all[all.length - 1]?.focus(); }
+      else if (e.key === "Enter" || e.key === " ") { e.preventDefault(); if (i >= 0) choose(all[i]); }
+      else if (e.key === "Escape" || e.key === "Tab") { e.preventDefault(); close(); trigger.focus(); }
+    };
+    document.addEventListener("click", (e) => { if (!combo.contains(e.target)) close(); });
+    // Follows the <select>: refilled (a scan) or disabled (scanning)
+    new MutationObserver(() => combo.render()).observe(select, { childList: true, attributes: true, attributeFilter: ["disabled"] });
+    select.addEventListener("change", () => combo.render());
+  }
+  combo.networks = networks ?? combo.networks ?? [];
+  combo.render = () => {
+    const trigger = $(".wifi-trigger", combo), list = $(".wifi-options", combo);
+    const row = (o) => {
+      const n = /^\d+$/.test(o.value) ? combo.networks[Number(o.value)] : null;
+      if (!n) return `<span class="wifi-name ${o.value === "" ? "muted" : ""}">${esc(o.textContent)}</span>`;
+      const security = n.enterprise ? "Enterprise, not supported" : n.security ? `${LOCK_ICON}${esc(n.security)}` : "open";
+      return `<span class="wifi-name">${esc(n.ssid)}</span>
+        <span class="wifi-meta">${security}${signalIcon(n.signal)}<span class="pct">${n.signal}%</span></span>`;
+    };
+    const options = [...select.options];
+    list.innerHTML = options.map((o) => `<li role="option" tabindex="-1" data-value="${esc(o.value)}"
+      aria-selected="${o.value === select.value}" ${o.disabled || o.value === "" ? 'aria-disabled="true"' : ""}>${row(o)}</li>`).join("");
+    const current = options.find((o) => o.value === select.value) || options[0];
+    trigger.innerHTML = current ? row(current) : "";
+    trigger.disabled = select.disabled;
+  };
+  combo.render();
+  return combo;
+}
+
 /** Signal 0–100 as four bars, in text (a dropdown option can't hold markup) */
 function signalText(signal) {
   const lit = signal >= 75 ? 4 : signal >= 50 ? 3 : signal >= 25 ? 2 : 1;
@@ -1687,6 +2085,7 @@ async function scanWifi(force = false) {
     ssidField.hidden = true;
     select.disabled = true;
     select.innerHTML = '<option value="">Scanning for Wi-Fi networks…</option>';
+    wifiCombo(select, []);
     status.className = "wifi-status muted small scanning";
     status.innerHTML = '<span class="spinner"></span> Scanning for Wi-Fi networks… this takes a few seconds.';
   };
@@ -1735,6 +2134,7 @@ function renderWifi(found) {
     `<option value="${OTHER}">Other network (hidden or not listed)…</option>`,
   ].join("");
   select.disabled = false;
+  wifiCombo(select, nets);
   const at = found.scannedAt ? new Date(found.scannedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : null;
   status.textContent = `${nets.length} network${nets.length === 1 ? "" : "s"} on 2.4 GHz${at ? `, scanned at ${at}` : ""}.`;
 
@@ -1765,6 +2165,8 @@ function renderWifi(found) {
   } else {
     showName(false);
   }
+  // The drawn list shows what was kept
+  wifiCombo(select).render();
   syncProvisionButton();
 }
 
@@ -1898,7 +2300,7 @@ $("#form-provision").addEventListener("submit", async (e) => {
   const setup = $("#dlg-provision");
   setup.close();
   await runSetup(body.name,
-    () => fetch("/api/ble/provision", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }),
+    () => fetch("/api/ble/provision", { method: "POST", headers: { "Content-Type": "application/json", "X-Requested-With": "emdx" }, body: JSON.stringify(body) }),
     () => setup.showModal());
 });
 
@@ -1968,7 +2370,7 @@ async function runSetup(name, request, back = null) {
 // ─── Boot ────────────────────────────────────────────────────────────────────
 
 $$("[data-close]").forEach((b) => (b.onclick = () => b.closest("dialog").close()));
-$("#btn-add").onclick = () => openAdd();
+
 $("#btn-about").onclick = openAbout;
 
 /** Version, project page, licence and the disclaimer */
@@ -1985,18 +2387,33 @@ function openAbout() {
     : "";
   $("#dlg-about").showModal();
 }
-$("#btn-provision").onclick = () => openProvision();
+
 
 (async () => {
+  // Accounts exist and nobody is logged in: only the login, nothing else is asked
+  try {
+    const me = await api("GET", "/api/me");
+    showMe(me);
+    if (me.accounts && !me.user) { showLogin(); return; }
+    // The first account can only be created on the computer running emdx serve
+    if (me.canCreateFirst && localStorageGet(SKIP_ADMIN_INVITE) !== "1") openAdminInvite();
+  } catch { /* older server */ }
   try {
     const f = await api("GET", "/api/features");
     state.features = f;
     state.bluetooth = !!f.bluetooth;
-    $("#btn-provision").hidden = !state.bluetooth;
   } catch { /* older server */ }
+  if (ADMIN_PAGE) {
+    $("#main-page").hidden = true;
+    $("#admin-page").hidden = false;
+    document.title = "emdx · Admin panel";
+    window.onhashchange = () => renderAdmin();
+    try { await loadDisplays(); } catch (e) { renderAdmin(); toast(e.message, "error"); }
+    return;
+  }
   try { await loadDisplays(); } catch (e) { toast(e.message, "error"); }
-  if (location.hash === "#setup" && state.bluetooth) openProvision();
-  if (location.hash === "#add") openAdd();
+  if (location.hash === "#setup" && state.bluetooth && isAdmin()) openProvision();
+  if (location.hash === "#add" && isAdmin()) openAdd();
   listenForThumbnails();
 })();
 

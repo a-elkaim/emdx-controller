@@ -3,7 +3,6 @@
 
 use std::{
     collections::HashMap,
-    convert::Infallible,
     net::{IpAddr, SocketAddr},
     path::{Path as FsPath, PathBuf},
     sync::{Arc, Mutex},
@@ -37,6 +36,12 @@ use crate::{
     saved_slideshow, settings,
 };
 
+mod access;
+
+/// Biggest login request (a name and a password)
+const LOGIN_BODY: usize = 4096;
+pub(crate) use access::{CLI_KEY_HEADER, REQUESTED_WITH};
+
 static INDEX_HTML: &str = include_str!("ui/index.html");
 static APP_JS: &str = include_str!("ui/app.js");
 static STYLE_CSS: &str = include_str!("ui/style.css");
@@ -53,6 +58,15 @@ pub(crate) struct ServeArgs {
     /// (0: only when asked)
     #[arg(long, default_value_t = 120, env = "EMDX_WIFI_SCAN_EVERY")]
     pub wifi_scan_every: u64,
+    /// Another host name this server answers to (repeat it, or separate them with
+    /// commas), e.g. the name of an HTTPS reverse proxy in front of it. This
+    /// computer's own names and addresses always work.
+    #[arg(long = "allowed-host", env = "EMDX_ALLOWED_HOSTS", value_delimiter = ',')]
+    pub allowed_hosts: Vec<String>,
+    /// Mark the session cookie `Secure` (sent over HTTPS only): for a server behind an
+    /// HTTPS reverse proxy
+    #[arg(long, env = "EMDX_SECURE_COOKIE")]
+    pub secure_cookie: bool,
 }
 
 #[derive(Clone)]
@@ -82,6 +96,15 @@ struct App {
     /// (connecting, retrying, waiting for its session) stop at once
     /// ([`stop_when_removed`])
     removed: tokio::sync::broadcast::Sender<String>,
+    /// Open sessions of the web accounts (see [`crate::accounts`])
+    sessions: Arc<crate::accounts::Sessions>,
+    /// What the command line sends with what it tells this server (written to
+    /// `serve.url`, readable by this user only)
+    cli_key: Arc<str>,
+    /// The host names API requests may carry (see [`access::check_origin`])
+    allowed_hosts: Arc<Vec<String>>,
+    /// The session cookie is `Secure` (`--secure-cookie`)
+    secure_cookie: bool,
 }
 
 /// The Wi-Fi list, kept up to date by [`scan_wifi_in_background`]
@@ -414,9 +437,13 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
     // Logging is set up by main before we get here.
     let config_path = config::default_path()?;
     let thumb_dir = thumbnail::default_out_dir(&config_path);
-    std::fs::create_dir_all(&thumb_dir)
+    thumbnail::create_private_dir(&thumb_dir)
         .with_context(|| format!("creating the thumbnail folder {}", thumb_dir.display()))?;
     let receiver = start_receiver(&args.bind, &thumb_dir).await?;
+    let config_path_for_sessions = config_path.clone();
+    // The address it listens on is one of its names too
+    let mut allowed_extra = args.allowed_hosts.clone();
+    allowed_extra.push(args.bind.clone());
     let app = App {
         config_path,
         locks: Arc::default(),
@@ -429,6 +456,13 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
         sent: Arc::default(),
         wifi: Arc::default(),
         removed: tokio::sync::broadcast::channel(16).0,
+        // Remembered logins outlive a restart
+        sessions: Arc::new(crate::accounts::Sessions::with_store(
+            crate::accounts::sessions_path(&config_path_for_sessions),
+        )),
+        cli_key: new_key().into(),
+        allowed_hosts: Arc::new(access::allowed_hosts(&allowed_extra)),
+        secure_cookie: args.secure_cookie,
     };
     // Only the saved displays may upload (read at each upload: one added, moved or
     // removed meanwhile counts at once)
@@ -452,11 +486,20 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
         .await
         .with_context(|| format!("listening on {addr}"))?;
     if !addr.ip().is_loopback() {
-        emdx_controller::say_err!(
-            "⚠️  The web UI is open to the network on {addr}, and it has no login: anyone who \
-             can reach this computer can control the displays (even change their PINs). Use \
-             --bind 127.0.0.1 (the default) to keep it local."
-        );
+        if app.accounts().is_ok_and(|a| a.is_empty()) {
+            emdx_controller::say_err!(
+                "⚠️  The web UI is open to the network on {addr}, and it has no login: anyone \
+                 who can reach this computer can control the displays (even change their \
+                 PINs). Add accounts with `emdx users add <name>`, or use --bind 127.0.0.1 \
+                 (the default) to keep it local."
+            );
+        } else {
+            emdx_controller::say_err!(
+                "⚠️  The web UI is open to the network on {addr} over plain HTTP: logins work, \
+                 but passwords cross the network unencrypted. Put it behind an HTTPS reverse \
+                 proxy on a shared network."
+            );
+        }
     }
     emdx_controller::say!(
         "🌐 emdx web UI on http://{addr} (displays: {})",
@@ -469,8 +512,10 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
         ip if ip.is_unspecified() => "127.0.0.1".to_string(),
         ip => ip.to_string(),
     };
-    let our_url = format!("http://{local}:{}\n", addr.port());
-    if let Err(e) = std::fs::write(&url_file, &our_url) {
+    // Its address, then the key the command line sends with what it tells it (the
+    // file is readable by this user only)
+    let our_url = format!("http://{local}:{}\n{}\n", addr.port(), app.cli_key);
+    if let Err(e) = config::write_private(&url_file, our_url.as_bytes()) {
         tracing::debug!("couldn't write {}: {e}", url_file.display());
     }
     // Removed only if it is still ours (another `emdx serve` may have started since)
@@ -483,7 +528,10 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
         }
     };
     let on_signal = forget_url.clone();
-    let served = axum::serve(listener, router(app))
+    let served = axum::serve(
+        listener,
+        router(app).into_make_service_with_connect_info::<SocketAddr>(),
+    )
         .with_graceful_shutdown(async move {
             stop_signal().await;
             on_signal();
@@ -609,6 +657,11 @@ fn router(app: App) -> Router {
             "/",
             get(|| async { asset(INDEX_HTML, "text/html; charset=utf-8") }),
         )
+        // The admin panel: the same page, which shows the panel at this address
+        .route(
+            "/admin",
+            get(|| async { asset(INDEX_HTML, "text/html; charset=utf-8") }),
+        )
         .route(
             "/app.js",
             get(|| async { asset(APP_JS, "text/javascript; charset=utf-8") }),
@@ -661,6 +714,27 @@ fn router(app: App) -> Router {
         .route("/api/displays/{name}/forget", post(forget))
         .route("/api/discover", get(discover))
         .route("/api/features", get(features))
+        // Small: a name and a password
+        .route(
+            "/api/login",
+            post(access::login).layer(DefaultBodyLimit::max(LOGIN_BODY)),
+        )
+        .route("/api/logout", post(access::logout))
+        .route("/api/me", get(access::me))
+        .route("/api/history", get(access::history))
+        .route(
+            "/api/admin/settings",
+            get(access::admin_settings).put(access::set_admin_settings),
+        )
+        .route(
+            "/api/admin/first-account",
+            post(access::first_account).layer(DefaultBodyLimit::max(LOGIN_BODY)),
+        )
+        .route("/api/admin/accounts", post(access::add_account))
+        .route(
+            "/api/admin/accounts/{name}",
+            axum::routing::patch(access::edit_account).delete(access::remove_account),
+        )
         .route("/api/wifi", get(wifi_networks))
         .route("/api/wifi/scan", post(rescan_wifi))
         .route("/api/events", get(events));
@@ -669,10 +743,24 @@ fn router(app: App) -> Router {
         .route("/api/ble/scan", get(ble::scan))
         .route("/api/ble/provision", post(ble::provision))
         .route("/api/displays/{name}/poe-plus-setup", post(ble::poe_plus_setup));
+    // From the outside in: logged, then the login checked, then recorded in the
+    // history (with who made it), then stopped if its display is removed meanwhile
     r.layer(DefaultBodyLimit::max(64 * 1024 * 1024))
         .layer(axum::middleware::from_fn_with_state(
             app.clone(),
             stop_when_removed,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            app.clone(),
+            access::record_history,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            app.clone(),
+            access::require_login,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            app.clone(),
+            access::check_origin,
         ))
         .layer(axum::middleware::from_fn(log_api_request))
         .with_state(app)
@@ -780,6 +868,11 @@ async fn features() -> Json<Value> {
         "repository": env!("CARGO_PKG_REPOSITORY"),
         "license": env!("CARGO_PKG_LICENSE"),
     }))
+}
+
+/// 128 random bits as hex: the command line's key
+fn new_key() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
 }
 
 // ─── Saved displays ──────────────────────────────────────────────────────────
@@ -1792,6 +1885,8 @@ async fn reset(
 #[cfg(feature = "ble")]
 mod ble {
     use super::*;
+    use std::convert::Infallible;
+    use crate::history::Entry;
     use emdx_controller::{
         ble::{
             bluez::{self, BluezLink},
@@ -1881,9 +1976,20 @@ mod ble {
     /// `{"msg": …}` …, then `{"done": {name, host}}` or `{"error": …}`.
     pub(super) async fn provision(
         State(app): State<App>,
+        axum::Extension(user): axum::Extension<access::CurrentUser>,
         Json(req): Json<ProvisionRequest>,
     ) -> Response {
-        stream_setup(app, move |app, tx| async move { run(&app, req, &tx).await })
+        // Recorded with what was asked, without the PINs and the Wi-Fi password
+        let asked = serde_json::json!({
+            "name": req.name, "network": req.network, "ssid": req.ssid, "ip": req.ip,
+            "orientation": req.orientation, "sleepTime": req.sleep_time,
+            "networkStandby": req.network_standby, "dailyRefresh": req.daily_refresh,
+            "acceptTerms": req.accept_terms,
+        });
+        let entry = Entry::new(user.name.as_deref(), Some(&req.name), "Set up a display over Bluetooth");
+        stream_setup(app, (entry, Some(asked)), move |app, tx| async move {
+            run(&app, req, &tx).await
+        })
     }
 
     /// PoE+ for a saved display on Wi-Fi, like the app's PoE+ switch: its settings are
@@ -1892,9 +1998,11 @@ mod ble {
     /// [`provision`].
     pub(super) async fn poe_plus_setup(
         State(app): State<App>,
+        axum::Extension(user): axum::Extension<access::CurrentUser>,
         Path(name): Path<String>,
     ) -> Response {
-        stream_setup(app, move |app, tx| async move {
+        let entry = Entry::new(user.name.as_deref(), Some(&name), "Set it up again with PoE+");
+        stream_setup(app, (entry, None), move |app, tx| async move {
             let req = poe_plus_request(&app, &name, &tx).await?;
             run(&app, req, &tx).await
         })
@@ -1974,8 +2082,9 @@ mod ble {
         })
     }
 
-    /// Run a setup on a thread of its own and stream its progress as JSON lines
-    fn stream_setup<F, Fut>(app: App, setup: F) -> Response
+    /// Run a setup on a thread of its own and stream its progress as JSON lines; its
+    /// outcome goes to the history (`record`: the entry, and what was asked)
+    fn stream_setup<F, Fut>(app: App, record: (Entry, Option<Value>), setup: F) -> Response
     where
         F: FnOnce(App, tokio::sync::mpsc::UnboundedSender<Value>) -> Fut + Send + 'static,
         Fut: std::future::Future<Output = anyhow::Result<Value>>,
@@ -1996,9 +2105,14 @@ mod ble {
                 .enable_all()
                 .build();
             let result = match rt {
-                Ok(rt) => rt.block_on(setup(app, tx.clone())),
+                Ok(rt) => rt.block_on(setup(app.clone(), tx.clone())),
                 Err(e) => Err(e.into()),
             };
+            let (mut entry, asked) = record;
+            entry.details = asked;
+            entry.ok = result.is_ok();
+            entry.error = result.as_ref().err().map(|e| format!("{e:#}"));
+            app.record_blocking(&entry);
             let _ = tx.send(match result {
                 Ok(done) => json!({ "done": done }),
                 Err(e) => json!({ "error": format!("{e:#}") }),
@@ -2620,6 +2734,13 @@ fn thumbnail_json(upload: &thumbnail::Upload, name: &str, relative: &str) -> Val
 mod tests {
     use super::*;
 
+    /// A client like emdx's own page: its changes carry `X-Requested-With: emdx`
+    fn client() -> reqwest::Client {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(REQUESTED_WITH.0, reqwest::header::HeaderValue::from_static(REQUESTED_WITH.1));
+        reqwest::Client::builder().default_headers(headers).build().unwrap()
+    }
+
     #[test]
     fn refused_logins_are_not_unreachable() {
         let blocked = ApiError::from(settings::login_failed("Blocked"));
@@ -2642,12 +2763,618 @@ mod tests {
         (url, dir)
     }
 
+    /// The session cookie a login answer sets, ready to send back
+    fn session_cookie(r: &reqwest::Response) -> String {
+        let set = r.headers()[reqwest::header::SET_COOKIE].to_str().unwrap();
+        set.split(';').next().unwrap().to_string()
+    }
+
+    /// No account: open as before, and the history records what was done, with no user
+    #[tokio::test]
+    async fn without_accounts_everything_is_open_and_recorded() {
+        let (url, dir) = start().await;
+        let c = client();
+        let me: Value = c.get(format!("{url}/api/me")).send().await.unwrap().json().await.unwrap();
+        assert_eq!(me, json!({ "accounts": false, "user": null, "admin": true, "historyDays": 14, "canCreateFirst": true }));
+        let r = c
+            .post(format!("{url}/api/displays"))
+            .json(&json!({ "name": "lobby", "host": "192.0.2.1", "pin": "123456", "verify": false }))
+            .send()
+            .await
+            .unwrap();
+        assert!(r.status().is_success());
+        let history = crate::history::read(&crate::history::path(&dir.path().join("config.json")), None, 10).unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].user, None);
+        assert_eq!(history[0].display.as_deref(), Some("lobby"));
+        assert_eq!(history[0].action, "Added a display to emdx");
+        // Reads are not recorded
+        c.get(format!("{url}/api/displays")).send().await.unwrap();
+        assert_eq!(crate::history::read(&crate::history::path(&dir.path().join("config.json")), None, 10).unwrap().len(), 1);
+    }
+
+    /// With an account: nothing without a login; then who did what is recorded, never
+    /// the PIN; logging out ends the session
+    #[tokio::test]
+    async fn with_accounts_a_login_is_needed_and_who_did_what_is_kept() {
+        let (url, dir) = start().await;
+        let config = dir.path().join("config.json");
+        let mut accounts = crate::accounts::Accounts::default();
+        accounts.add("alice", "correct horse", false).unwrap();
+        accounts.save(&crate::accounts::path(&config)).unwrap();
+        let c = client();
+
+        let r = c.get(format!("{url}/api/displays")).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(r.json::<Value>().await.unwrap()["reason"], "login");
+        // What the login page needs stays open
+        let me: Value = c.get(format!("{url}/api/me")).send().await.unwrap().json().await.unwrap();
+        assert_eq!(me, json!({ "accounts": true, "user": null, "admin": false, "historyDays": 14, "canCreateFirst": false }));
+        assert!(c.get(format!("{url}/")).send().await.unwrap().status().is_success());
+
+        let r = c
+            .post(format!("{url}/api/login"))
+            .json(&json!({ "user": "alice", "password": "wrong horse" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+        let r = c
+            .post(format!("{url}/api/login"))
+            .json(&json!({ "user": "alice", "password": "correct horse" }))
+            .send()
+            .await
+            .unwrap();
+        assert!(r.status().is_success());
+        let set = r.headers()[reqwest::header::SET_COOKIE].to_str().unwrap().to_string();
+        assert!(set.contains("HttpOnly") && set.contains("SameSite=Strict"), "{set}");
+        let cookie = session_cookie(&r);
+
+        let me: Value = c.get(format!("{url}/api/me")).header("cookie", &cookie).send().await.unwrap().json().await.unwrap();
+        assert_eq!(me["user"], "alice");
+        let r = c
+            .post(format!("{url}/api/displays"))
+            .header("cookie", &cookie)
+            .json(&json!({ "name": "lobby", "host": "192.0.2.1", "pin": "123456", "verify": false }))
+            .send()
+            .await
+            .unwrap();
+        assert!(r.status().is_success());
+        // A refused change is recorded too, with why
+        let r = c
+            .post(format!("{url}/api/displays"))
+            .header("cookie", &cookie)
+            .json(&json!({ "name": "bad name!", "host": "192.0.2.2", "pin": "123456", "verify": false }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+
+        let h: Value = c
+            .get(format!("{url}/api/history"))
+            .header("cookie", &cookie)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let entries = h["entries"].as_array().unwrap();
+        let actions: Vec<_> = entries.iter().map(|e| e["action"].as_str().unwrap()).collect();
+        assert_eq!(
+            actions,
+            [
+                "Added a display to emdx",
+                "Added a display to emdx",
+                "Logged in",
+                "Login failed (wrong user name or password)",
+            ]
+        );
+        assert!(entries.iter().all(|e| e["user"] == "alice"));
+        assert_eq!(entries[0]["ok"], false);
+        assert!(entries[0]["error"].as_str().is_some());
+        assert_eq!(entries[1]["ok"], true);
+        assert_eq!(entries[1]["details"]["host"], "192.0.2.1");
+        assert!(!h.to_string().contains("123456"), "never the PIN");
+
+        let r = c.post(format!("{url}/api/logout")).header("cookie", &cookie).send().await.unwrap();
+        assert!(r.status().is_success());
+        let r = c.get(format!("{url}/api/displays")).header("cookie", &cookie).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    async fn login(url: &str, user: &str, password: &str) -> String {
+        let r = client()
+            .post(format!("{url}/api/login"))
+            .json(&json!({ "user": user, "password": password }))
+            .send()
+            .await
+            .unwrap();
+        assert!(r.status().is_success(), "{user} logs in");
+        session_cookie(&r)
+    }
+
+    /// Only an admin changes the history retention (two weeks by default); everyone
+    /// may while there are no accounts
+    #[tokio::test]
+    async fn the_admin_panel_is_for_admins() {
+        let (url, dir) = start().await;
+        let c = client();
+        let get = |cookie: Option<String>| {
+            let mut r = c.get(format!("{url}/api/admin/settings"));
+            if let Some(cookie) = cookie {
+                r = r.header("cookie", cookie);
+            }
+            r.send()
+        };
+        // No accounts: open, like everything else
+        let r = get(None).await.unwrap();
+        assert!(r.status().is_success());
+        assert_eq!(r.json::<Value>().await.unwrap()["historyDays"], 14);
+
+        let config = dir.path().join("config.json");
+        let mut accounts = crate::accounts::Accounts::default();
+        accounts.add("alice", "correct horse", false).unwrap(); // first: admin
+        accounts.add("bob", "battery staple", false).unwrap();
+        accounts.save(&crate::accounts::path(&config)).unwrap();
+        let alice = login(&url, "alice", "correct horse").await;
+        let bob = login(&url, "bob", "battery staple").await;
+
+        let me: Value = c.get(format!("{url}/api/me")).header("cookie", &bob).send().await.unwrap().json().await.unwrap();
+        assert_eq!(me["admin"], false);
+        assert_eq!(get(Some(bob.clone())).await.unwrap().status(), StatusCode::FORBIDDEN);
+        let r = c
+            .put(format!("{url}/api/admin/settings"))
+            .header("cookie", &bob)
+            .json(&json!({ "historyDays": 30 }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+
+        let panel: Value = get(Some(alice.clone())).await.unwrap().json().await.unwrap();
+        assert_eq!(panel["historyDays"], 14);
+        assert_eq!(panel["accounts"].as_array().unwrap().len(), 2);
+        let put = |days: u32| {
+            c.put(format!("{url}/api/admin/settings"))
+                .header("cookie", &alice)
+                .json(&json!({ "historyDays": days }))
+                .send()
+        };
+        assert!(put(30).await.unwrap().status().is_success());
+        assert_eq!(put(0).await.unwrap().status(), StatusCode::BAD_REQUEST);
+        assert_eq!(put(366).await.unwrap().status(), StatusCode::BAD_REQUEST);
+        let panel: Value = get(Some(alice.clone())).await.unwrap().json().await.unwrap();
+        assert_eq!(panel["historyDays"], 30);
+
+        let history = crate::history::read(&crate::history::path(&config), None, 20).unwrap();
+        let changed: Vec<_> = history
+            .iter()
+            .filter(|e| e.action == "Changed the web interface's settings")
+            .map(|e| (e.user.as_deref(), e.ok))
+            .collect();
+        assert_eq!(
+            changed,
+            [(Some("alice"), false), (Some("alice"), false), (Some("alice"), true), (Some("bob"), false)]
+        );
+    }
+
+    /// The page's invitation creates the first account, an admin, logged in at once;
+    /// once one exists it is refused
+    #[tokio::test]
+    async fn the_first_account_can_be_created_from_the_page_only() {
+        let (url, dir) = start().await;
+        let c = client();
+        let create = |user: &str, password: &str| {
+            c.post(format!("{url}/api/admin/first-account"))
+                .json(&json!({ "user": user, "password": password }))
+                .send()
+        };
+        // Forwarded through a proxy: not treated as direct from this computer
+        let me: Value = c
+            .get(format!("{url}/api/me"))
+            .header("x-forwarded-for", "198.51.100.7")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(me["canCreateFirst"], false);
+        let r = c
+            .post(format!("{url}/api/admin/first-account"))
+            .header("x-forwarded-for", "198.51.100.7")
+            .json(&json!({ "user": "mallory", "password": "correct horse" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+        assert_eq!(create("alice", "short").await.unwrap().status(), StatusCode::BAD_REQUEST);
+        assert_eq!(create("bad name!", "long enough").await.unwrap().status(), StatusCode::BAD_REQUEST);
+        let r = create("alice", "correct horse").await.unwrap();
+        assert!(r.status().is_success());
+        let cookie = session_cookie(&r);
+        let me: Value = c.get(format!("{url}/api/me")).header("cookie", &cookie).send().await.unwrap().json().await.unwrap();
+        assert_eq!((me["user"].as_str(), me["admin"].as_bool()), (Some("alice"), Some(true)));
+        // Now a login is needed, and no other "first" account can be made
+        assert_eq!(c.get(format!("{url}/api/displays")).send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(create("mallory", "correct horse").await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        let r = c
+            .post(format!("{url}/api/admin/first-account"))
+            .header("cookie", &cookie)
+            .json(&json!({ "user": "bob", "password": "battery staple" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::CONFLICT);
+        let accounts = crate::accounts::Accounts::load(&crate::accounts::path(&dir.path().join("config.json"))).unwrap();
+        assert_eq!(accounts.users.keys().collect::<Vec<_>>(), ["alice"]);
+        let history = crate::history::read(&crate::history::path(&dir.path().join("config.json")), None, 10).unwrap();
+        assert_eq!(history[1].action, "Created the first account (admin)");
+    }
+
+    /// Regular users work with the saved displays; admins also manage them, the
+    /// history and the accounts (from the admin panel)
+    #[tokio::test]
+    async fn regular_users_use_displays_and_admins_manage() {
+        let (url, dir) = start().await;
+        let config = dir.path().join("config.json");
+        let c = client();
+        c.post(format!("{url}/api/displays"))
+            .json(&json!({ "name": "lobby", "host": "192.0.2.1", "pin": "123456", "verify": false }))
+            .send()
+            .await
+            .unwrap();
+        let mut accounts = crate::accounts::Accounts::default();
+        accounts.add("alice", "correct horse", false).unwrap(); // first: admin
+        accounts.save(&crate::accounts::path(&config)).unwrap();
+        let alice = login(&url, "alice", "correct horse").await;
+
+        // The admin adds a regular user from the admin panel
+        let r = c
+            .post(format!("{url}/api/admin/accounts"))
+            .header("cookie", &alice)
+            .json(&json!({ "user": "bob", "password": "battery staple", "admin": false }))
+            .send()
+            .await
+            .unwrap();
+        assert!(r.status().is_success());
+        let bob = login(&url, "bob", "battery staple").await;
+
+        // Bob: no managing displays, no history, no admin panel
+        for (method, path) in [
+            (reqwest::Method::POST, "/api/displays"),
+            (reqwest::Method::DELETE, "/api/displays/lobby"),
+            (reqwest::Method::GET, "/api/history"),
+            (reqwest::Method::GET, "/api/admin/settings"),
+            (reqwest::Method::POST, "/api/admin/accounts"),
+        ] {
+            let r = c
+                .request(method.clone(), format!("{url}{path}"))
+                .header("cookie", &bob)
+                .json(&json!({}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::FORBIDDEN, "{method} {path}");
+        }
+        // ...but the saved displays are his to use (here: refused for its own reason)
+        let r = c.get(format!("{url}/api/displays")).header("cookie", &bob).send().await.unwrap();
+        assert!(r.status().is_success());
+        let r = c.post(format!("{url}/api/displays/lobby/wake")).header("cookie", &bob).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST, "no MAC saved, not forbidden");
+
+        // Roles and passwords, with the same rule as `emdx users`: always an admin
+        let patch = |cookie: &str, who: &str, body: Value| {
+            c.patch(format!("{url}/api/admin/accounts/{who}"))
+                .header("cookie", cookie.to_string())
+                .json(&body)
+                .send()
+        };
+        assert_eq!(patch(&alice, "alice", json!({ "admin": false })).await.unwrap().status(), StatusCode::BAD_REQUEST);
+        assert!(patch(&alice, "bob", json!({ "admin": true })).await.unwrap().status().is_success());
+        let me: Value = c.get(format!("{url}/api/me")).header("cookie", &bob).send().await.unwrap().json().await.unwrap();
+        assert_eq!(me["admin"], true, "promoted at once");
+        assert!(patch(&alice, "bob", json!({ "admin": false, "password": "new password!" })).await.unwrap().status().is_success());
+        // A new password ends his session
+        let r = c.get(format!("{url}/api/displays")).header("cookie", &bob).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+        let r = c.delete(format!("{url}/api/admin/accounts/bob")).header("cookie", &alice).send().await.unwrap();
+        assert!(r.status().is_success());
+        let accounts = crate::accounts::Accounts::load(&crate::accounts::path(&config)).unwrap();
+        assert_eq!(accounts.users.keys().collect::<Vec<_>>(), ["alice"]);
+
+        let history = crate::history::read(&crate::history::path(&config), None, 50).unwrap();
+        let text = serde_json::to_string(&history).unwrap();
+        assert!(!text.contains("battery staple") && !text.contains("new password!"), "no password kept");
+        assert!(history.iter().any(|e| e.user.as_deref() == Some("bob") && !e.ok && e.action == "Removed it from emdx"));
+        assert!(history.iter().any(|e| e.action == "Changed an account" && e.details.as_ref().is_some_and(|d| d["account"] == "bob")));
+    }
+
+    /// Who may call a route once accounts exist
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Access {
+        /// Anyone: what the login page needs
+        Open,
+        /// Any logged-in account
+        Login,
+        /// Admins only
+        Admin,
+    }
+
+    /// Every route of the server, and who may call it. A route missing here fails
+    /// [`every_route_is_protected`]: a new one needs a decision.
+    /// `(method, path, access, called as an admin)`: routes with side effects outside
+    /// the test (a Bluetooth or Wi-Fi scan, a network search) aren't called as admin.
+    const ROUTES: &[(&str, &str, Access, bool)] = {
+        use Access::*;
+        &[
+            ("GET", "/", Open, true),
+            ("GET", "/admin", Open, true),
+            ("GET", "/app.js", Open, true),
+            ("GET", "/style.css", Open, true),
+            ("GET", "/api/me", Open, true),
+            ("GET", "/api/features", Open, true),
+            ("POST", "/api/login", Open, true),
+            ("POST", "/api/logout", Login, true),
+            ("GET", "/api/displays", Login, true),
+            ("POST", "/api/displays", Admin, true),
+            ("PATCH", "/api/displays/{name}", Admin, true),
+            ("DELETE", "/api/displays/{name}", Admin, true),
+            ("POST", "/api/displays/{name}/default", Admin, true),
+            ("GET", "/api/displays/{name}/status", Login, true),
+            ("PUT", "/api/displays/{name}/settings", Login, true),
+            ("POST", "/api/displays/{name}/wake", Login, true),
+            ("POST", "/api/displays/{name}/sleep", Login, true),
+            ("POST", "/api/displays/{name}/image", Login, true),
+            ("POST", "/api/displays/{name}/slideshow", Login, true),
+            ("GET", "/api/displays/{name}/slideshow/saved", Login, true),
+            ("PUT", "/api/displays/{name}/slideshow/saved", Login, true),
+            ("GET", "/api/displays/{name}/slideshow/image/{id}", Login, true),
+            ("POST", "/api/displays/{name}/slideshow/send", Login, true),
+            ("POST", "/api/displays/{name}/schedule", Login, true),
+            ("POST", "/api/displays/{name}/identify", Login, true),
+            ("POST", "/api/displays/{name}/refresh-now", Login, true),
+            ("POST", "/api/displays/{name}/empty-storage", Login, true),
+            ("POST", "/api/displays/{name}/pairing-mode", Admin, true),
+            ("POST", "/api/displays/{name}/change-pin", Login, true),
+            ("GET", "/api/displays/{name}/thumbnail", Login, true),
+            ("POST", "/api/displays/{name}/thumbnail", Login, true),
+            ("GET", "/api/displays/{name}/thumbnail/image", Login, true),
+            // The command line's note of what it sent: a session or the server's key
+            ("POST", "/api/displays/{name}/sent", Login, true),
+            ("GET", "/api/displays/{name}/sent/image", Login, true),
+            ("POST", "/api/displays/{name}/reset", Login, true),
+            ("POST", "/api/displays/{name}/forget", Admin, true),
+            ("POST", "/api/displays/{name}/poe-plus-setup", Admin, true),
+            ("GET", "/api/discover", Admin, false),
+            ("GET", "/api/wifi", Admin, true),
+            ("POST", "/api/wifi/scan", Admin, false),
+            ("GET", "/api/events", Login, true),
+            ("GET", "/api/history", Admin, true),
+            ("GET", "/api/admin/settings", Admin, true),
+            ("PUT", "/api/admin/settings", Admin, true),
+            ("POST", "/api/admin/first-account", Admin, true),
+            ("POST", "/api/admin/accounts", Admin, true),
+            ("PATCH", "/api/admin/accounts/{name}", Admin, true),
+            ("DELETE", "/api/admin/accounts/{name}", Admin, true),
+            ("GET", "/api/ble/scan", Admin, false),
+            ("POST", "/api/ble/provision", Admin, true),
+        ]
+    };
+
+    /// The route paths `router` declares, read from this file
+    fn declared_paths() -> std::collections::BTreeSet<String> {
+        let source = include_str!("serve.rs");
+        let start = source.find("fn router(app: App) -> Router {").unwrap();
+        let body = &source[start..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        body.split('"')
+            .skip(1)
+            .step_by(2)
+            .filter(|s| s.starts_with('/'))
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// Once accounts exist, every route answers as its [`ROUTES`] entry says: 401
+    /// without a session (unless open), 403 for a regular user on an admin route,
+    /// never refused otherwise; and no route escapes the table.
+    #[tokio::test]
+    async fn every_route_is_protected() {
+        let listed: std::collections::BTreeSet<String> =
+            ROUTES.iter().map(|(_, p, _, _)| p.to_string()).collect();
+        assert_eq!(
+            declared_paths(),
+            listed,
+            "every route of `router` needs an entry in ROUTES (left: declared, right: listed)"
+        );
+
+        let (url, dir) = start().await;
+        let config = dir.path().join("config.json");
+        let mut accounts = crate::accounts::Accounts::default();
+        accounts.add("alice", "correct horse", true).unwrap();
+        accounts.add("bob", "battery staple", false).unwrap();
+        accounts.save(&crate::accounts::path(&config)).unwrap();
+        let admin = login(&url, "alice", "correct horse").await;
+        let regular = login(&url, "bob", "battery staple").await;
+        let c = client();
+        let call = |method: &str, path: &str, cookie: Option<&str>| {
+            // An unknown display and account: nothing reaches a real one
+            let path = path.replace("{name}", "nobody").replace("{id}", "1");
+            let mut r = c
+                .request(method.parse().unwrap(), format!("{url}{path}"))
+                .header("content-type", "application/json")
+                .body("{}");
+            if let Some(cookie) = cookie {
+                r = r.header("cookie", cookie);
+            }
+            r.send()
+        };
+        let refused = |s: StatusCode| s == StatusCode::UNAUTHORIZED || s == StatusCode::FORBIDDEN;
+        for &(method, path, access, call_as_admin) in ROUTES {
+            let anonymous = call(method, path, None).await.unwrap().status();
+            match access {
+                Access::Open => assert!(!refused(anonymous), "{method} {path}: {anonymous}"),
+                _ => assert_eq!(anonymous, StatusCode::UNAUTHORIZED, "{method} {path} without a session"),
+            }
+            if path == "/api/logout" {
+                continue; // it would end the sessions used below
+            }
+            let as_regular = call(method, path, Some(&regular)).await.unwrap().status();
+            match access {
+                Access::Admin => assert_eq!(as_regular, StatusCode::FORBIDDEN, "{method} {path} as a regular user"),
+                _ => assert!(!refused(as_regular), "{method} {path} as a regular user: {as_regular}"),
+            }
+            if call_as_admin {
+                let as_admin = call(method, path, Some(&admin)).await.unwrap().status();
+                assert!(!refused(as_admin), "{method} {path} as an admin: {as_admin}");
+            }
+        }
+    }
+
+    /// Logging in can't fill the server's memory or history, and guesses sent at the
+    /// same time are counted before they are checked
+    #[tokio::test]
+    async fn logins_are_bounded_and_guesses_counted_up_front() {
+        let (url, dir) = start().await;
+        let config = dir.path().join("config.json");
+        let mut accounts = crate::accounts::Accounts::default();
+        accounts.add("alice", "correct horse", true).unwrap();
+        accounts.save(&crate::accounts::path(&config)).unwrap();
+        let c = client();
+        let login = |user: String, password: &'static str| {
+            c.post(format!("{url}/api/login"))
+                .json(&json!({ "user": user, "password": password }))
+                .send()
+        };
+        // A huge request: refused before it is read
+        let r = login("u".repeat(1_000_000), "x").await.unwrap();
+        assert_eq!(r.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        // Not a possible name: refused, and nothing recorded
+        let r = login("not a name!".into(), "whatever").await.unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+        assert!(crate::history::read(&crate::history::path(&config), None, 10).unwrap().is_empty());
+
+        // Ten wrong passwords at once: only five are checked, the others refused
+        let attempts: Vec<_> = (0..10).map(|_| login("alice".into(), "wrong horse")).collect();
+        let statuses: Vec<StatusCode> = futures_join(attempts).await;
+        let refused = statuses.iter().filter(|s| **s == StatusCode::TOO_MANY_REQUESTS).count();
+        assert!(refused >= 5, "{statuses:?}");
+        // ...and even the right password waits now, without flooding the history
+        let r = login("alice".into(), "correct horse").await.unwrap();
+        assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS);
+        let entries = crate::history::read(&crate::history::path(&config), None, 50).unwrap();
+        let refused_entries = entries
+            .iter()
+            .filter(|e| e.action == "Login refused (too many wrong passwords)")
+            .count();
+        assert_eq!(refused_entries, 1, "only the start of the lockout is recorded");
+    }
+
+    /// Run requests at the same time; their status codes, in order
+    async fn futures_join<F>(requests: Vec<F>) -> Vec<StatusCode>
+    where
+        F: std::future::Future<Output = reqwest::Result<reqwest::Response>> + Send + 'static,
+    {
+        let handles: Vec<_> = requests.into_iter().map(tokio::spawn).collect();
+        let mut out = Vec::new();
+        for h in handles {
+            out.push(h.await.unwrap().unwrap().status());
+        }
+        out
+    }
+
+    /// Without accounts too: no API for an unexpected host name (DNS rebinding), and
+    /// no change from another site or without emdx's own header
+    #[tokio::test]
+    async fn other_sites_and_other_names_are_refused() {
+        let (url, _dir) = start().await;
+        let plain = reqwest::Client::new();
+        let add = json!({ "name": "lobby", "host": "192.0.2.1", "pin": "123456", "verify": false });
+        // A page that pointed its own name at this computer
+        let r = plain.get(format!("{url}/api/displays")).header("host", "evil.example").send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+        // The page itself still loads (nothing in it is private)
+        let r = plain.get(format!("{url}/")).header("host", "evil.example").send().await.unwrap();
+        assert!(r.status().is_success());
+        // A change without the header (a plain form from another site can't add it)
+        let r = plain.post(format!("{url}/api/displays")).json(&add).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+        // From another origin, or flagged cross-site by the browser
+        let r = client().post(format!("{url}/api/displays")).header("origin", "http://evil.example").json(&add).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+        let r = client().post(format!("{url}/api/displays")).header("sec-fetch-site", "cross-site").json(&add).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+        // emdx's own page: same origin, with the header
+        let origin = url.clone();
+        let r = client().post(format!("{url}/api/displays")).header("origin", origin).json(&add).send().await.unwrap();
+        assert!(r.status().is_success());
+    }
+
+    /// The page can't switch the login off by removing the last account, and the
+    /// admin route doesn't create the first one (only the invitation, locally)
+    #[tokio::test]
+    async fn the_last_account_stays_and_the_first_comes_from_the_invitation() {
+        let (url, dir) = start().await;
+        let c = client();
+        let r = c
+            .post(format!("{url}/api/admin/accounts"))
+            .json(&json!({ "user": "mallory", "password": "long enough", "admin": true }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST, "no account yet: not through here");
+        let r = c
+            .post(format!("{url}/api/admin/first-account"))
+            .json(&json!({ "user": "alice", "password": "correct horse" }))
+            .send()
+            .await
+            .unwrap();
+        assert!(r.status().is_success(), "from this computer");
+        let alice = session_cookie(&r);
+        let r = c.delete(format!("{url}/api/admin/accounts/alice")).header("cookie", &alice).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        let accounts = crate::accounts::Accounts::load(&crate::accounts::path(&dir.path().join("config.json"))).unwrap();
+        assert_eq!(accounts.users.len(), 1, "still there");
+    }
+
+    /// The command line's note of what it sent carries the server's key, not a session
+    #[tokio::test]
+    async fn the_command_line_needs_the_key_once_accounts_exist() {
+        let (url, dir) = start().await;
+        let config = dir.path().join("config.json");
+        let c = client();
+        c.post(format!("{url}/api/displays"))
+            .json(&json!({ "name": "lobby", "host": "192.0.2.1", "pin": "123456", "verify": false }))
+            .send()
+            .await
+            .unwrap();
+        let mut accounts = crate::accounts::Accounts::default();
+        accounts.add("alice", "correct horse", false).unwrap();
+        accounts.save(&crate::accounts::path(&config)).unwrap();
+        let image = imaging::encode_jpeg_rgb(&image::RgbImage::new(8, 8), 80).unwrap();
+        let send = |key: Option<&str>| {
+            let mut r = c
+                .post(format!("{url}/api/displays/lobby/sent"))
+                .header("content-type", "image/jpeg")
+                .body(image.clone());
+            if let Some(key) = key {
+                r = r.header(CLI_KEY_HEADER, key);
+            }
+            r.send()
+        };
+        assert_eq!(send(None).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(send(Some("wrong")).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        assert!(send(Some("test-key")).await.unwrap().status().is_success());
+    }
+
     /// An image sent from the command line is announced to open pages and served as a
     /// small preview until the display's own thumbnail comes
     #[tokio::test]
     async fn an_image_sent_elsewhere_is_shown_at_once() {
         let (url, _dir, app) = start_app().await;
-        let c = reqwest::Client::new();
+        let c = client();
         c.post(format!("{url}/api/displays"))
             .json(&json!({ "name": "lobby", "host": "192.0.2.1", "pin": "123456", "verify": false }))
             .send()
@@ -2720,18 +3447,29 @@ mod tests {
             sent: Arc::default(),
             wifi: Arc::default(),
             removed: tokio::sync::broadcast::channel(16).0,
+            sessions: Arc::default(),
+            cli_key: "test-key".into(),
+            allowed_hosts: Arc::new(access::allowed_hosts(&[])),
+            secure_cookie: false,
         };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let served = app.clone();
-        tokio::spawn(async move { axum::serve(listener, router(served)).await.unwrap() });
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                router(served).into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap()
+        });
         (url, dir, app)
     }
 
     #[tokio::test]
     async fn removing_a_display_stops_the_requests_still_trying_to_reach_it() {
         let (url, _dir, app) = start_app().await;
-        let c = reqwest::Client::new();
+        let c = client();
         c.post(format!("{url}/api/displays"))
             .json(&json!({ "name": "busy", "host": "192.0.2.7", "pin": "123456", "verify": false }))
             .send()
@@ -2772,7 +3510,7 @@ mod tests {
     #[tokio::test]
     async fn pins_that_are_not_six_digits_are_refused() {
         let (url, _dir) = start().await;
-        let c = reqwest::Client::new();
+        let c = client();
         let add = |pin: &str| json!({ "name": "lobby", "host": "192.0.2.1", "pin": pin, "verify": false });
         for bad in ["éa", "12345", "abcdef"] {
             let r = c
@@ -2812,7 +3550,7 @@ mod tests {
     #[tokio::test]
     async fn learned_state_follows_renames_and_goes_with_removals() {
         let (url, _dir, app) = start_app().await;
-        let c = reqwest::Client::new();
+        let c = client();
         let add = |name: &str| json!({ "name": name, "host": "192.0.2.1", "pin": "123456", "verify": false });
         c.post(format!("{url}/api/displays"))
             .json(&add("lobby"))
@@ -2848,7 +3586,7 @@ mod tests {
     #[tokio::test]
     async fn api_answers_are_never_cached() {
         let (url, _dir) = start().await;
-        let c = reqwest::Client::new();
+        let c = client();
         for r in [
             c.get(format!("{url}/api/displays")).send().await.unwrap(),
             c.get(format!("{url}/api/displays/nope/status"))
@@ -2918,7 +3656,7 @@ mod tests {
     #[tokio::test]
     async fn thumbnails_are_asked_for_and_served_back() {
         let (url, dir) = start().await;
-        let c = reqwest::Client::new();
+        let c = client();
         c.post(format!("{url}/api/displays"))
             .json(
                 &json!({ "name": "lobby", "host": "192.0.2.10", "pin": "123456", "verify": false }),
@@ -2996,12 +3734,17 @@ mod tests {
             .to_str()
             .unwrap()
             .starts_with("text/javascript"));
+        // The admin panel is a page of its own address (the same page, shown as the panel)
+        let admin = reqwest::get(format!("{url}/admin")).await.unwrap();
+        assert_eq!(admin.status(), 200);
+        assert!(admin.text().await.unwrap().contains("id=\"admin-page\""));
+        assert_eq!(reqwest::get(format!("{url}/elsewhere")).await.unwrap().status(), 404);
     }
 
     #[tokio::test]
     async fn manages_saved_displays_in_the_cli_config() {
         let (url, dir) = start().await;
-        let c = reqwest::Client::new();
+        let c = client();
         let add = |name: &str| {
             c.post(format!("{url}/api/displays"))
                 .json(
@@ -3072,7 +3815,7 @@ mod tests {
     #[tokio::test]
     async fn forget_keeps_a_display_it_cannot_reach() {
         let (url, dir) = start().await;
-        let c = reqwest::Client::new();
+        let c = client();
         // Nothing listens on MDC there: the connection is refused at once
         c.post(format!("{url}/api/displays"))
             .json(&json!({ "name": "gone", "host": "127.0.0.1", "pin": "123456", "verify": false }))
@@ -3105,7 +3848,7 @@ mod tests {
     #[tokio::test]
     async fn saved_slideshows_round_trip() {
         let (url, dir) = start().await;
-        let c = reqwest::Client::new();
+        let c = client();
         c.post(format!("{url}/api/displays"))
             .json(&json!({ "name": "d", "host": "192.0.2.10", "pin": "123456", "verify": false }))
             .send()
@@ -3218,7 +3961,7 @@ mod tests {
     #[tokio::test]
     async fn rejects_bad_slideshows_before_connecting() {
         let (url, _dir) = start().await;
-        let c = reqwest::Client::new();
+        let c = client();
         c.post(format!("{url}/api/displays"))
             .json(&json!({ "name": "d", "host": "192.0.2.10", "pin": "123456", "verify": false }))
             .send()
@@ -3249,7 +3992,7 @@ mod tests {
     #[tokio::test]
     async fn rejects_bad_schedules_before_connecting() {
         let (url, _dir) = start().await;
-        let c = reqwest::Client::new();
+        let c = client();
         c.post(format!("{url}/api/displays"))
             .json(&json!({ "name": "d", "host": "192.0.2.10", "pin": "123456", "verify": false }))
             .send()
@@ -3289,7 +4032,7 @@ mod tests {
     #[tokio::test]
     async fn rejects_bad_settings_before_connecting() {
         let (url, _dir) = start().await;
-        let c = reqwest::Client::new();
+        let c = client();
         c.post(format!("{url}/api/displays"))
             .json(&json!({ "name": "d", "host": "192.0.2.10", "pin": "123456", "verify": false }))
             .send()

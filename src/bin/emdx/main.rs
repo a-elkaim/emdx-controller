@@ -1,5 +1,7 @@
+mod accounts;
 mod config;
 mod fanout;
+mod history;
 mod picker;
 #[cfg(feature = "ble")]
 mod provision;
@@ -357,6 +359,12 @@ enum Command {
     },
     /// Run the web UI (same displays and features as the CLI)
     Serve(serve::ServeArgs),
+    /// Accounts of the web UI: once one exists, `emdx serve` asks for a login and
+    /// its history records who did what (the CLI itself never asks)
+    Users {
+        #[command(subcommand)]
+        action: accounts::UsersCommand,
+    },
     /// Internal: scan Wi-Fi networks and print them as one marked JSON line. `emdx
     /// serve` runs it as a child process, so the scan library's own terminal output
     /// can be captured and logged properly.
@@ -550,6 +558,7 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Displays { action } => manage_displays(action.unwrap_or(DisplaysAction::List)),
         Command::Discover { timeout } => discover(timeout).await,
         Command::Serve(args) => serve::run(args).await,
+        Command::Users { action } => accounts::run(action),
         Command::WifiScan => {
             wifi::print_scan();
             Ok(())
@@ -795,6 +804,7 @@ async fn run(cli: Cli) -> Result<()> {
                 | Command::Displays { .. }
                 | Command::Discover { .. }
                 | Command::Serve(_)
+                | Command::Users { .. }
                 | Command::WifiScan => {
                     unreachable!("handled above")
                 }
@@ -1296,7 +1306,12 @@ async fn show_image(
 pub(crate) async fn tell_serve(device: &Target, image: Vec<u8>) {
     let Some(name) = device.name.as_deref() else { return };
     let Ok(config) = config::default_path() else { return };
-    let Ok(url) = std::fs::read_to_string(serve::serve_url_file(&config)) else {
+    let Ok(file) = std::fs::read_to_string(serve::serve_url_file(&config)) else {
+        return;
+    };
+    // Its address, then its key (needed once it has accounts)
+    let mut lines = file.lines();
+    let (Some(url), key) = (lines.next(), lines.next().unwrap_or_default().trim()) else {
         return;
     };
     let url = format!(
@@ -1314,6 +1329,8 @@ pub(crate) async fn tell_serve(device: &Target, image: Vec<u8>) {
             .build()?
             .post(&url)
             .header("content-type", kind)
+            .header(serve::CLI_KEY_HEADER, key)
+            .header(serve::REQUESTED_WITH.0, serve::REQUESTED_WITH.1)
             .body(image)
             .send()
             .await?

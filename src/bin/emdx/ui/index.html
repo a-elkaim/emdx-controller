@@ -9,19 +9,20 @@
 </head>
 <body>
   <header class="topbar">
-    <div class="brand">
+    <a class="brand" href="/" title="Back to the displays">
       <span class="mark" aria-hidden="true"></span>
       <span class="word">emdx</span>
       <span class="tag">e-paper displays</span>
-    </div>
+    </a>
     <nav class="top-actions">
-      <button class="btn ghost" id="btn-add" title="A display that is already set up and on your network">Add an already set up display</button>
-      <button class="btn accent" id="btn-provision" hidden>Set up a new display</button>
+      <a class="btn ghost" id="btn-admin" href="/admin" hidden title="Displays, history and accounts (admins)">Admin panel</a>
+      <a class="btn ghost" id="btn-displays" href="/" hidden title="Back to the displays">← Displays</a>
+      <button class="btn ghost" id="btn-logout" hidden>Log out</button>
       <button class="btn ghost" id="btn-about" title="Version, project page and disclaimer">About</button>
     </nav>
   </header>
 
-  <main class="layout">
+  <main class="layout" id="main-page">
     <aside class="sidebar">
       <h2 class="eyebrow">Displays</h2>
       <ul id="display-list" class="display-list"></ul>
@@ -36,6 +37,50 @@
       </div>
     </section>
   </main>
+
+  <!-- The admin panel, at /admin (admins only; everyone while there are no accounts) -->
+  <main class="layout" id="admin-page" hidden>
+    <aside class="sidebar">
+      <h2 class="eyebrow">Admin panel</h2>
+      <ul class="admin-nav" id="admin-nav"></ul>
+    </aside>
+    <section class="detail admin-content" id="admin-content"></section>
+  </main>
+
+  <!-- Log in (once accounts exist: `emdx users add`) -->
+  <dialog id="dlg-login" class="sheet narrow">
+    <form id="form-login" class="stack">
+      <h3>Log in to emdx</h3>
+      <label>User name <input name="user" required autocomplete="username" autocapitalize="off"></label>
+      <label>Password <input name="password" type="password" required autocomplete="current-password"></label>
+      <label class="check"><input type="checkbox" name="remember"><span>Remember me on this device (30 days)</span></label>
+      <p class="form-error" hidden></p>
+      <div class="actions">
+        <button type="submit" class="btn accent">Log in</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Invitation to create the first account (an admin) while there is none -->
+  <dialog id="dlg-invite" class="sheet narrow">
+    <form id="form-invite" class="stack">
+      <h3>Set up an admin account?</h3>
+      <p class="muted small">This web interface has no accounts: anyone who can open it can control
+        the displays. With an account, it asks for a login, and its <strong>History</strong> records who
+        did what. This first account is an admin: admins add displays, see the history and manage the
+        accounts, from the <strong>Admin panel</strong>, where you can add more (admins or regular users).</p>
+      <label>User name <input name="user" autocomplete="username" autocapitalize="off" pattern="[A-Za-z0-9._@\-]{1,32}"></label>
+      <label>Password <span class="muted small">(at least 8 characters)</span>
+        <input name="password" type="password" minlength="8" maxlength="72" autocomplete="new-password"></label>
+      <label>Enter the password again <input name="again" type="password" autocomplete="new-password"></label>
+      <label class="check"><input type="checkbox" name="never"><span>Don't ask me again (this browser)</span></label>
+      <p class="form-error" hidden></p>
+      <div class="actions">
+        <button type="button" class="btn ghost" id="invite-skip">Skip</button>
+        <button type="submit" class="btn accent">Create the admin account</button>
+      </div>
+    </form>
+  </dialog>
 
   <!-- Add a display that is already set up -->
   <dialog id="dlg-add" class="sheet wide">
