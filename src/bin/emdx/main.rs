@@ -1389,11 +1389,13 @@ async fn schedule_cmd(
 ) -> Result<()> {
     // clap gives the values of every `--at` in one list: time, image, time, image…
     let mut planned: Vec<schedule::Entry<PathBuf>> = at
-        .chunks_exact(2)
-        .map(|pair| {
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|[time, image]| {
             Ok(schedule::Entry {
-                start: content::StartTime::parse(&pair[0]).map_err(anyhow::Error::msg)?,
-                image: PathBuf::from(&pair[1]),
+                start: content::StartTime::parse(time).map_err(anyhow::Error::msg)?,
+                image: PathBuf::from(image),
             })
         })
         .collect::<Result<_>>()?;
