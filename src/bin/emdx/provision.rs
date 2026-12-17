@@ -7,7 +7,8 @@ use clap::Args;
 
 use emdx_controller::{
     ble::{
-        bluez::{self, BluezLink, Found},
+        platform::{self as bluetooth, DisplayLink},
+        Found,
         proto::{self, StaticIp},
         session::{BleSession, NetworkPlan},
     },
@@ -227,7 +228,7 @@ fn describe(f: &Found) -> String {
 async fn scan(seconds: u64) -> Result<Vec<Found>> {
     println!("🔍 Scanning Bluetooth for EMDX displays ({seconds}s)...");
     let _waiting = emdx_controller::log::wait_spinner(Some(Duration::from_secs(seconds)));
-    bluez::scan(Duration::from_secs(seconds)).await
+    bluetooth::scan(Duration::from_secs(seconds)).await
 }
 
 /// Answers to the settings questions; `None` keeps the display's own value.
@@ -628,7 +629,7 @@ pub(crate) async fn run(args: ProvisionArgs) -> Result<()> {
 
     // ── Bluetooth phase ─────────────────────────────────────────────────────
     println!("🔗 Connecting to {address} over Bluetooth...");
-    let link = BluezLink::connect(&address, plan.pin.parse().ok(), Duration::from_secs(30)).await?;
+    let link = DisplayLink::connect(&address, plan.pin.parse().ok(), Duration::from_secs(30)).await?;
     let mut ble = BleSession::new(link);
     let phase = provision::network_phase(&mut ble, &plan, timing, &mut progress).await;
     ble.into_link().close().await;
@@ -744,7 +745,7 @@ pub(crate) async fn run(args: ProvisionArgs) -> Result<()> {
 /// Connect, authorize and read — no setting is changed. The bond is removed on exit.
 async fn probe(address: &str, pin: &str) -> Result<()> {
     println!("🔗 Connecting to {address} over Bluetooth...");
-    let link = BluezLink::connect(address, pin.parse().ok(), Duration::from_secs(30)).await?;
+    let link = DisplayLink::connect(address, pin.parse().ok(), Duration::from_secs(30)).await?;
     println!("   MTU {}", emdx_controller::ble::session::Link::mtu(&link));
     let mut ble = BleSession::new(link);
     let result: Result<()> = async {

@@ -37,7 +37,7 @@ use tokio::{
     net::{TcpListener, TcpStream},
     sync::mpsc,
 };
-use tokio_rustls::{server::TlsStream, TlsAcceptor};
+use tokio_rustls::server::TlsStream;
 
 /// The path the ePaper app registers (`ConfigWebServerRoutingKt`).
 pub const CALLBACK_PATH: &str = "/device-thumbnail";
@@ -181,18 +181,22 @@ fn server_config(
 }
 
 /// Write `bytes` to `path` atomically, readable by the owner only (it holds a private key).
+/// On Windows the file inherits its folder's access list: in the user's profile
+/// (`%APPDATA%`), only that user (and administrators) can read it.
 fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
-    use std::{io::Write as _, os::unix::fs::OpenOptionsExt as _};
+    use std::io::Write as _;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
     let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&tmp)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut f = options.open(&tmp)?;
     f.write_all(bytes)?;
     f.sync_all()?;
     std::fs::rename(&tmp, path)?;
@@ -212,7 +216,7 @@ pub(crate) struct TlsListener {
 
 impl TlsListener {
     pub(crate) fn new(tcp: TcpListener, cert: &CmsCert, what: &'static str) -> Self {
-        let acceptor = TlsAcceptor::from(cert.config.clone());
+        let config = cert.config.clone();
         let local = tcp
             .local_addr()
             .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 0)));
@@ -222,9 +226,10 @@ impl TlsListener {
             loop {
                 let (stream, addr) = Listener::accept(&mut tcp).await;
                 crate::say!("🔌 {addr} connected to the {what} (TLS)");
-                let (acceptor, tx) = (acceptor.clone(), tx.clone());
+                let (config, tx) = (config.clone(), tx.clone());
                 tokio::spawn(async move {
-                    match tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await
+                    match tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, handshake(stream, config))
+                        .await
                     {
                         Ok(Ok(tls)) => {
                             let _ = tx.send((tls, addr)).await;
@@ -241,6 +246,34 @@ impl TlsListener {
             accepting,
         }
     }
+}
+
+/// A TLS handshake in two steps, so a failure says when the client gave up: before
+/// its first message (it dropped the connection: nothing to do with the
+/// certificate), or after seeing the certificate (a display that trusts another one,
+/// pushed by another program since, refuses it so)
+async fn handshake(
+    stream: TcpStream,
+    config: Arc<rustls::ServerConfig>,
+) -> std::result::Result<TlsStream<TcpStream>, String> {
+    let start = tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), stream)
+        .await
+        .map_err(|e| format!("{e}, before any TLS message from it (it dropped the connection)"))?;
+    {
+        let hello = start.client_hello();
+        tracing::debug!(
+            "TLS hello: server name {:?}, {} cipher suites",
+            hello.server_name(),
+            hello.cipher_suites().len()
+        );
+    }
+    start.into_stream(config).await.map_err(|e| {
+        format!(
+            "{e}, after it received this computer's certificate. It may trust another one: \
+             one pushed since by another program (the Samsung app, another emdx), or \
+             before this certificate was made"
+        )
+    })
 }
 
 impl Drop for TlsListener {
@@ -347,9 +380,11 @@ impl Upload {
         let path = self.path_in(out_dir);
         let dir = path.parent().context("the thumbnail path has no parent")?;
         // Owner-only, like the rest of emdx's files: what the displays show
-        tokio::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
+        let mut builder = tokio::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        builder.mode(0o700);
+        builder
             .create(dir)
             .await
             .with_context(|| format!("creating {}", dir.display()))?;
@@ -906,16 +941,26 @@ async fn read_bounded(
 }
 
 /// The default thumbnails folder, readable by its owner only (also when it was made
-/// earlier, readable by the group)
+/// earlier, readable by the group). On Windows it inherits the access list of the
+/// folder it is made in (in the user's profile: that user only).
 pub fn create_private_dir(dir: &Path) -> Result<()> {
-    use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    builder
         .create(dir)
         .with_context(|| format!("creating {}", dir.display()))?;
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
-        .with_context(|| format!("restricting {}", dir.display()))
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("restricting {}", dir.display()))?;
+    }
+    Ok(())
 }
 
 /// `emdx thumbnail` and `emdx serve` write here unless `--out` says otherwise:
@@ -1131,12 +1176,15 @@ mod tests {
     /// Every emdx process must present the certificate the display was last given
     #[test]
     fn a_saved_cms_cert_is_reused_and_private() {
-        use std::os::unix::fs::PermissionsExt as _;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("cms-server.pem");
         let first = CmsCert::load_or_create(&path, "192.168.1.5").unwrap();
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
         let again = CmsCert::load_or_create(&path, "10.0.0.2").unwrap();
         assert_eq!(first.pem, again.pem);
 
@@ -1147,6 +1195,7 @@ mod tests {
         assert_eq!(CmsCert::load_or_create(&path, "").unwrap().pem, fresh.pem);
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_thumbnails_folder_is_owner_only() {
         use std::os::unix::fs::PermissionsExt as _;

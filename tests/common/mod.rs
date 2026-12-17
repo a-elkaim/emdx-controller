@@ -359,6 +359,9 @@ async fn simulate_upload(
 }
 
 pub async fn start(pin: &str, behavior: Behavior) -> MockDisplay {
+    // The mock display is on this computer: no server needs the network (and no
+    // firewall asks about the test program)
+    emdx_controller::cms::listen_on_loopback_only();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let display = MockDisplay {

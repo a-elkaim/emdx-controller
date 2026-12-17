@@ -2,6 +2,8 @@ mod accounts;
 mod config;
 mod fanout;
 mod history;
+// Only `emdx setup` (Bluetooth) picks from a list
+#[cfg_attr(not(feature = "ble"), allow(dead_code))]
 mod picker;
 #[cfg(feature = "ble")]
 mod provision;
@@ -478,9 +480,33 @@ enum DisplaysAction {
     },
 }
 
+/// Colours, the wait spinner and the arrow-key list use escape codes: Windows
+/// Terminal understands them already, the classic console only once asked to.
+/// Nothing changes when the output is not a console (redirected to a file).
+#[cfg(windows)]
+fn enable_escape_codes() {
+    use windows_sys::Win32::System::Console::{
+        GetConsoleMode, GetStdHandle, SetConsoleMode, ENABLE_VIRTUAL_TERMINAL_PROCESSING,
+        STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
+    };
+    for which in [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        // SAFETY: reads and sets the mode of this process's own standard handles;
+        // GetConsoleMode fails (and nothing is set) when one isn't a console
+        unsafe {
+            let handle = GetStdHandle(which);
+            let mut mode = 0;
+            if GetConsoleMode(handle, &mut mode) != 0 {
+                SetConsoleMode(handle, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+            }
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() {
     let _ = dotenvy::dotenv();
+    #[cfg(windows)]
+    enable_escape_codes();
     let cli = Cli::parse();
     // Set logging up first, so every later line (and any error) is captured.
     if let Err(e) = emdx_controller::log::init(emdx_controller::log::Options {

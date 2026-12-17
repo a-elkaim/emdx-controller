@@ -19,15 +19,15 @@ Everything is in one small binary, `emdx`, with two ways to use it:
 - a **command line** (`emdx --help`);
 - a **web interface** with the same features (`emdx serve`).
 
-Both share the same list of saved displays, so a display added in one shows up in the other. Tested with an EM32DX on Linux.
+Both share the same list of saved displays, so a display added in one shows up in the other. Tested with an EM32DX on Linux and Windows.
 
 ## 2. Compatibility
 
-**Linux only, for now.** `emdx` is built and tested on Linux, with an EM32DX.
+**Linux and Windows**, on x86_64 and arm64, tested with an EM32DX (on Linux, and on Windows x86_64).
 
-It relies on Linux in a few places: the Bluetooth setup uses BlueZ, the Wi-Fi list in the web setup uses the Linux wireless interface (nl80211), and finding a display's MAC address reads the system's ARP table.
+Each uses its own system services: the Bluetooth setup uses BlueZ on Linux and the Windows Bluetooth APIs on Windows 10/11; the Wi-Fi list in the setup uses the Linux wireless interface (nl80211) or the Windows WLAN service; finding a display's MAC address reads the system's ARP table.
 
-macOS and Windows are not supported at the moment.
+macOS is not supported at the moment.
 
 ## 3. Installation
 
@@ -38,7 +38,9 @@ tar xzf emdx-*-linux.tar.gz
 sudo install emdx-*-linux/emdx /usr/local/bin/
 ```
 
-**Or build it from source**, with Rust 1.89 or newer and the D-Bus development files (for the Bluetooth setup; `sudo apt install libdbus-1-dev pkg-config` on Debian/Ubuntu):
+For **Windows 10/11** there is `emdx-<version>-x86_64-windows.zip`, and `emdx-<version>-aarch64-windows.zip` for Windows on Arm (e.g. Snapdragon laptops): unzip it and run `emdx.exe` from a terminal (Windows Terminal, PowerShell or `cmd`), or put its folder on your `PATH`. Nothing else is needed. The first time `emdx` sends an image or runs `emdx serve`, Windows Firewall asks whether to let it on the network: allow it on **private** networks, or the displays can't fetch the images (see [Web interface](docs/web.md)).
+
+**Or build it from source**, with Rust 1.89 or newer; on Linux also the D-Bus development files (for the Bluetooth setup; `sudo apt install libdbus-1-dev pkg-config` on Debian/Ubuntu):
 
 ```bash
 cargo build --release
@@ -55,13 +57,13 @@ emdx show-image --image photo.jpg   # show an image on it
 emdx serve                          # or use the web interface: http://localhost:3001
 ```
 
-Bluetooth setup needs BlueZ's experimental API turned on: see [Requirements](docs/build.md#requirements).
+On Linux, Bluetooth setup needs BlueZ's experimental API turned on: see [Requirements](docs/build.md#requirements). On Windows it only needs Bluetooth turned on.
 
 ![The emdx web interface](docs/screenshots/web-overview.png)
 
 ## 5. Documentation
 
-- [How to compile](docs/build.md): requirements (Bluetooth / BlueZ), building, publishing a release, running the tests.
+- [How to compile](docs/build.md): requirements (Linux and Windows, Bluetooth), building, publishing a release, running the tests.
 - [Command line](docs/cli.md): setting up and adding displays, showing images, thumbnails, status, settings, managing and resetting displays, web accounts, logs.
 - [Web interface](docs/web.md): the same features from `emdx serve`, with screenshots; optional accounts, and a history of who did what.
 - [Changelog](CHANGELOG.md): what changed in each version.

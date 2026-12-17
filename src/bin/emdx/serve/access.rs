@@ -84,20 +84,40 @@ fn host_name(host: &str) -> String {
     name.to_ascii_lowercase()
 }
 
+/// This computer's name
+#[cfg(unix)]
+fn computer_name() -> Option<String> {
+    let mut buf = [0u8; 256];
+    // SAFETY: gethostname writes at most `buf.len()` bytes into `buf`
+    if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } != 0 {
+        return None;
+    }
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    std::str::from_utf8(&buf[..end]).ok().map(String::from)
+}
+
+/// This computer's name (its DNS host name, not the 15-character NetBIOS one)
+#[cfg(windows)]
+fn computer_name() -> Option<String> {
+    use windows_sys::Win32::System::SystemInformation::{
+        ComputerNameDnsHostname, GetComputerNameExW,
+    };
+    let mut buf = [0u16; 256];
+    let mut len = buf.len() as u32;
+    // SAFETY: writes at most `len` UTF-16 units into `buf`, and the count written to `len`
+    if unsafe { GetComputerNameExW(ComputerNameDnsHostname, buf.as_mut_ptr(), &mut len) } == 0 {
+        return None;
+    }
+    String::from_utf16(&buf[..(len as usize).min(buf.len())]).ok()
+}
+
 /// The host names this server answers to: this computer (`localhost`, its name,
 /// its addresses) and those given with `--allowed-host`
 pub(super) fn allowed_hosts(extra: &[String]) -> Vec<String> {
     let mut names: Vec<String> = ["localhost", "127.0.0.1", "::1"].map(String::from).to_vec();
-    let mut buf = [0u8; 256];
-    // SAFETY: gethostname writes at most `buf.len()` bytes into `buf`
-    if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } == 0 {
-        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-        if let Ok(name) = std::str::from_utf8(&buf[..end]) {
-            if !name.is_empty() {
-                names.push(name.to_ascii_lowercase());
-                names.push(format!("{}.local", name.to_ascii_lowercase()));
-            }
-        }
+    if let Some(name) = computer_name().filter(|n| !n.is_empty()) {
+        names.push(name.to_ascii_lowercase());
+        names.push(format!("{}.local", name.to_ascii_lowercase()));
     }
     names.extend(
         if_addrs::get_if_addrs()

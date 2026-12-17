@@ -313,7 +313,6 @@ mod tests {
 
     #[test]
     fn entries_are_kept_newest_first_and_private() {
-        use std::os::unix::fs::PermissionsExt as _;
         let dir = tempfile::tempdir().unwrap();
         let file = path(&dir.path().join("config.json"));
         for (i, display) in ["lobby", "hall", "lobby"].iter().enumerate() {
@@ -321,8 +320,12 @@ mod tests {
             e.ok = i != 1;
             record(&file, &e, DEFAULT_DAYS).unwrap();
         }
-        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
 
         let all = read(&file, None, 10).unwrap();
         let actions: Vec<_> = all.iter().map(|e| e.action.as_str()).collect();

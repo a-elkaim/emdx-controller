@@ -98,7 +98,12 @@ fn broadcast_addresses() -> Vec<std::net::Ipv4Addr> {
 
 pub async fn wake_to(mac: &str, target: &str) -> Result<()> {
     let packet = magic_packet(parse_mac(mac)?);
-    let socket = UdpSocket::bind("0.0.0.0:0").await?;
+    // From loopback to a loopback target (nothing for a firewall to ask about),
+    // else from every interface, for the LAN broadcast
+    let loopback = target
+        .parse::<std::net::SocketAddr>()
+        .is_ok_and(|a| a.ip().is_loopback());
+    let socket = UdpSocket::bind(if loopback { "127.0.0.1:0" } else { "0.0.0.0:0" }).await?;
     socket.set_broadcast(true)?;
     socket
         .send_to(&packet, target)

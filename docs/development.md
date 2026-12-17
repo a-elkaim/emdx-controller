@@ -18,8 +18,9 @@ This part is for programmers who want to dive into the code.
 **Seeing what is on the screen (thumbnails).** The other direction of the same trick: `emdx` starts a receiver, pushes its self-signed certificate (`D2 20`, as the app does) and sends `C7 54` with the URL `https://<you>:6869/device-thumbnail`. Over plain HTTP (`http://<you>:6868/…`, only with `emdx thumbnail --plain-http`) the display acknowledges but never uploaded in our tests. The display answers with a `multipart/form-data` POST, which `emdx` saves per serial: the JPEG plus `device_id` (its serial), `content_id`, `content_name`, `content_type`, `content_player_type` and timestamps. A display posts one on its own whenever what it shows changes, so `emdx serve` listens all the time rather than only while asked. Reverse-engineered from the Samsung app.
 
 **First-time setup (Bluetooth LE).** A display in setup mode advertises a GATT service whose characteristic carries framed commands (2-byte header: id, fragment, more, operation, length; long payloads are split into chunks).
-1. `emdx` connects over LE only (BlueZ `ConnectDevice`; a plain connect may pick Bluetooth Classic on this dual-mode display).
-2. Pairing uses LE Secure Connections ("Just Works"): started by the display on older firmware, or initiated by `emdx` on newer firmware (when the setup advert indicates the newer Bluetooth stack).
+1. `emdx` connects over LE only (BlueZ `ConnectDevice`; a plain connect may pick Bluetooth Classic on this dual-mode display. On Windows, `BluetoothLEDevice` is LE only).
+2. Pairing uses LE Secure Connections ("Just Works"): started by the display on older firmware, or initiated by `emdx` on newer firmware (when the setup advert indicates the newer Bluetooth stack). On Windows `emdx` always starts it right after connecting, answering the request itself (`DeviceInformationCustomPairing`): the computer sends the pairing request in either case, the display's "start" being only a request for one.
+   The setup characteristic (Write + Indicate) has **no CCCD**: the setup service spans handles 40-42 (service, characteristic, value), and the display indicates without being asked. BlueZ and Android just listen. On Windows, WinRT's `ValueChanged` never fires without a CCCD subscription, so the values are read through the Win32 GATT API (`BluetoothGATTRegisterEvent` on the setup service, opened shared), which delivers them.
 3. `emdx` authorizes with the PIN (a bcrypt challenge), then sends the network settings.
 4. Once the display reports its IP address, the rest of the setup runs over MDC.
 
@@ -44,7 +45,7 @@ This part is for programmers who want to dive into the code.
 | `src/content.rs` | the manifest, in the Android app's exact JSON shape |
 | `src/slideshow.rs` | slideshows (the app's playlists) |
 | `src/schedule.rs` | schedules: one manifest block per start time |
-| `src/ble/` | Bluetooth setup protocol (`proto.rs`, `session.rs`) and the BlueZ transport (`bluez.rs`) |
+| `src/ble/` | Bluetooth setup protocol (`proto.rs`, `session.rs`) and the transports: BlueZ on Linux (`bluez.rs`), WinRT on Windows (`winrt.rs`), `ble::platform` being this build's |
 | `src/provision.rs` | the setup flow (Bluetooth phase, then MDC phase) |
 | `src/log.rs` | progress lines (`say!`), the `-v` / `--quiet` filters, logcat formatting and `--log-file` |
 | `src/placeholder.rs` | the identification image and factory-reset notice (text rendering with an embedded font) |

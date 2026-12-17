@@ -44,13 +44,35 @@ static PLAIN_HTTP: AtomicBool = AtomicBool::new(false);
 /// taken, e.g. by `emdx serve`'s thumbnail receiver or another send in progress
 pub const SPARE_PORTS: std::ops::RangeInclusive<u16> = 6870..=6879;
 
+/// Listen on loopback only (instead of every interface) when set: for tests, so a
+/// desktop firewall doesn't ask about each test program (Windows asks for every new
+/// program that listens on the network). Displays can't reach such a server.
+static LOOPBACK_ONLY: AtomicBool = AtomicBool::new(cfg!(test));
+
+/// Make the content server and the thumbnail receiver listen on 127.0.0.1 only. For
+/// tests, where the display is a mock on this computer.
+#[doc(hidden)]
+pub fn listen_on_loopback_only() {
+    LOOPBACK_ONLY.store(true, Ordering::Relaxed);
+}
+
+/// Where servers the displays connect to listen: every interface (a display reaches
+/// this computer over the LAN), or loopback in tests
+pub(crate) fn listen_ip() -> std::net::IpAddr {
+    if LOOPBACK_ONLY.load(Ordering::Relaxed) {
+        std::net::Ipv4Addr::LOCALHOST.into()
+    } else {
+        std::net::Ipv4Addr::UNSPECIFIED.into()
+    }
+}
+
 /// Listen on `preferred` (the app's port), else the first free one of
 /// [`SPARE_PORTS`] (the thumbnail receiver of `emdx serve` holds 6869), so a
 /// firewall rule can name them all; else any port, with a warning. `what` says
 /// what for, in that warning.
 pub(crate) async fn bind_preferred_or_spare(preferred: u16, what: &str) -> Result<TcpListener> {
     for port in std::iter::once(preferred).chain(SPARE_PORTS) {
-        if let Ok(l) = TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], port))).await {
+        if let Ok(l) = TcpListener::bind(SocketAddr::new(listen_ip(), port)).await {
             return Ok(l);
         }
     }
@@ -60,7 +82,7 @@ pub(crate) async fn bind_preferred_or_spare(preferred: u16, what: &str) -> Resul
         SPARE_PORTS.start(),
         SPARE_PORTS.end()
     );
-    TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], 0)))
+    TcpListener::bind(SocketAddr::new(listen_ip(), 0))
         .await
         .with_context(|| format!("no free port for {what}"))
 }

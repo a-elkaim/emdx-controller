@@ -12,7 +12,9 @@ use bluer::{
 };
 use tokio_stream::{Stream, StreamExt};
 
+pub use super::Found;
 use super::{
+    looks_like_emdx,
     proto::{self, Advert},
     session::Link,
 };
@@ -23,22 +25,6 @@ const BOND_WAIT: Duration = Duration::from_secs(10);
 /// connecting; the app allows 20 s after service discovery).
 const PASSIVE_BOND_WAIT: Duration = Duration::from_secs(20);
 
-/// A display seen while scanning.
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct Found {
-    pub address: String,
-    pub name: Option<String>,
-    pub rssi: Option<i16>,
-    /// `Some` when advertising in setup mode (connectable for setup).
-    pub advert: Option<Advert>,
-}
-
-impl Found {
-    pub fn in_setup_mode(&self) -> bool {
-        self.advert.is_some_and(|a| a.setup_mode)
-    }
-}
-
 async fn adapter(session: &Session) -> Result<Adapter> {
     let adapter = session.default_adapter().await.context(
         "no Bluetooth adapter found (is Bluetooth enabled? try `rfkill unblock bluetooth`)",
@@ -48,12 +34,6 @@ async fn adapter(session: &Session) -> Result<Adapter> {
         .await
         .context("powering on the Bluetooth adapter")?;
     Ok(adapter)
-}
-
-fn looks_like_emdx(name: Option<&str>) -> bool {
-    name.is_some_and(|n| {
-        n.contains("EMDX") || n.contains("ePaper") || n.contains("EM32DX") || n.contains("EM13DX")
-    })
 }
 
 /// How long to look for a display's advert right before connecting (the app: 10 s)
@@ -178,6 +158,9 @@ fn pairing_agent(passkey: Option<u32>) -> Agent {
         ..Default::default()
     }
 }
+
+/// The link [`super::platform`] connects with
+pub type DisplayLink = BluezLink;
 
 /// Connected GATT link to a display's setup characteristic.
 pub struct BluezLink {

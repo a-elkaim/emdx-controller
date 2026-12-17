@@ -103,8 +103,9 @@ async fn refused_connection_is_an_io_error() {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         l.local_addr().unwrap().port()
     };
+    // Windows retries a refused connection for ~2 s before failing it, even locally
     let err = device(port, "1")
-        .connect(Duration::from_secs(2))
+        .connect(Duration::from_secs(10))
         .await
         .err()
         .unwrap();

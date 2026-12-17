@@ -1,15 +1,12 @@
 //! A list to pick from with the arrow keys, in the terminal: ↑/↓ (or k/j) move,
-//! Enter picks, Ctrl+C cancels. Linux terminals only (raw mode through termios);
-//! without a terminal, callers ask in another way.
+//! Enter picks, Ctrl+C cancels. Raw mode through termios on Linux, through the
+//! console API on Windows; without a terminal, callers ask in another way.
 //!
 //! The terminal is always put back as it was: on every return, and also when the
 //! process panics or is stopped by a signal (terminate, hang-up, quit, interrupt)
 //! while the list is shown.
 
-use std::{
-    io::{IsTerminal, Read, Write},
-    sync::atomic::{AtomicBool, Ordering},
-};
+use std::io::{IsTerminal, Read, Write};
 
 use anyhow::{bail, Result};
 
@@ -118,106 +115,243 @@ pub(crate) fn render(items: &[String], selected: usize, top: usize, rows: usize,
     out
 }
 
-/// The terminal's size: (rows, columns), or a safe guess
-fn terminal_size() -> (usize, usize) {
-    // SAFETY: TIOCGWINSZ fills a winsize for a terminal descriptor
-    let mut size: libc::winsize = unsafe { std::mem::zeroed() };
-    let ok = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut size) } == 0;
-    if ok && size.ws_row > 0 && size.ws_col > 0 {
-        (usize::from(size.ws_row), usize::from(size.ws_col))
-    } else {
-        (24, 80)
-    }
+/// A panic puts the terminal back too (release builds abort on panic, after the
+/// hook runs)
+fn restore_on_panic() {
+    static HOOK: std::sync::Once = std::sync::Once::new();
+    HOOK.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            sys::restore_terminal();
+            previous(info);
+        }));
+    });
 }
 
-/// The terminal's settings before raw mode, while it is on (for the panic hook and
-/// the signal handlers, which can't take a lock)
-static RAW_ON: AtomicBool = AtomicBool::new(false);
-static mut SAVED: libc::termios = unsafe { std::mem::zeroed() };
+/// Raw mode through termios, put back from signal handlers too
+#[cfg(unix)]
+mod sys {
+    use std::{
+        io::Write as _,
+        sync::atomic::{AtomicBool, Ordering},
+    };
 
-/// Put the terminal back, once: from the normal path, a panic or a signal (only
-/// async-signal-safe calls)
-fn restore_terminal() {
-    if RAW_ON.swap(false, Ordering::SeqCst) {
-        // SAFETY: SAVED was written before RAW_ON was set, and isn't written again
-        // until RAW_ON is false
-        unsafe {
-            libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, std::ptr::addr_of!(SAVED));
-            let show = b"\x1b[?25h";
-            libc::write(libc::STDOUT_FILENO, show.as_ptr().cast(), show.len());
+    use anyhow::{bail, Result};
+
+    /// The terminal's size: (rows, columns), or a safe guess
+    pub(super) fn terminal_size() -> (usize, usize) {
+        // SAFETY: TIOCGWINSZ fills a winsize for a terminal descriptor
+        let mut size: libc::winsize = unsafe { std::mem::zeroed() };
+        let ok = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut size) } == 0;
+        if ok && size.ws_row > 0 && size.ws_col > 0 {
+            (usize::from(size.ws_row), usize::from(size.ws_col))
+        } else {
+            (24, 80)
         }
     }
-}
 
-/// The signals that stop the process while the list is shown
-const STOPPING: [libc::c_int; 4] = [libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT, libc::SIGINT];
+    /// The terminal's settings before raw mode, while it is on (for the panic hook and
+    /// the signal handlers, which can't take a lock)
+    static RAW_ON: AtomicBool = AtomicBool::new(false);
+    static mut SAVED: libc::termios = unsafe { std::mem::zeroed() };
 
-extern "C" fn on_signal(signal: libc::c_int) {
-    restore_terminal();
-    // SAFETY: back to the default action, then the signal again: the process
-    // stops as it would have, with the terminal restored
-    unsafe {
-        libc::signal(signal, libc::SIG_DFL);
-        libc::raise(signal);
+    /// Put the terminal back, once: from the normal path, a panic or a signal (only
+    /// async-signal-safe calls)
+    pub(super) fn restore_terminal() {
+        if RAW_ON.swap(false, Ordering::SeqCst) {
+            // SAFETY: SAVED was written before RAW_ON was set, and isn't written again
+            // until RAW_ON is false
+            unsafe {
+                libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, std::ptr::addr_of!(SAVED));
+                let show = b"\x1b[?25h";
+                libc::write(libc::STDOUT_FILENO, show.as_ptr().cast(), show.len());
+            }
+        }
     }
-}
 
-/// The terminal as it was, put back when dropped (also on an error, a panic or a
-/// signal)
-struct RawMode {
-    previous: [libc::sighandler_t; 4],
-}
+    /// The signals that stop the process while the list is shown
+    const STOPPING: [libc::c_int; 4] = [libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT, libc::SIGINT];
 
-impl RawMode {
-    /// No echo, a key at a time, Ctrl+C read as a key (so the terminal is always
-    /// restored before stopping)
-    fn on() -> Result<RawMode> {
-        let fd = libc::STDIN_FILENO;
-        let mut saved: libc::termios = unsafe { std::mem::zeroed() };
-        // SAFETY: tcgetattr fills `saved` for a valid descriptor
-        if unsafe { libc::tcgetattr(fd, &mut saved) } != 0 {
-            bail!("the terminal can't be read: {}", std::io::Error::last_os_error());
-        }
-        let mut raw = saved;
-        raw.c_lflag &= !(libc::ICANON | libc::ECHO | libc::ISIG);
-        raw.c_cc[libc::VMIN] = 1;
-        raw.c_cc[libc::VTIME] = 0;
-        // A panic puts the terminal back too (release builds abort on panic, after
-        // the hook runs)
-        static HOOK: std::sync::Once = std::sync::Once::new();
-        HOOK.call_once(|| {
-            let previous = std::panic::take_hook();
-            std::panic::set_hook(Box::new(move |info| {
-                restore_terminal();
-                previous(info);
-            }));
-        });
-        // SAFETY: nothing reads SAVED while RAW_ON is false
-        unsafe { *std::ptr::addr_of_mut!(SAVED) = saved };
-        RAW_ON.store(true, Ordering::SeqCst);
-        let mut previous = [libc::SIG_DFL; 4];
-        for (slot, signal) in previous.iter_mut().zip(STOPPING) {
-            // SAFETY: installs a handler that only makes async-signal-safe calls
-            *slot = unsafe { libc::signal(signal, on_signal as *const () as libc::sighandler_t) };
-        }
-        // SAFETY: applies a copy of the current settings, changed above
-        if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &raw) } != 0 {
-            let e = std::io::Error::last_os_error();
-            drop(RawMode { previous });
-            bail!("the terminal can't be set: {e}");
-        }
-        Ok(RawMode { previous })
-    }
-}
-
-impl Drop for RawMode {
-    fn drop(&mut self) {
+    extern "C" fn on_signal(signal: libc::c_int) {
         restore_terminal();
-        for (handler, signal) in self.previous.iter().zip(STOPPING) {
-            // SAFETY: puts back the handlers found in `on`
-            unsafe { libc::signal(signal, *handler) };
+        // SAFETY: back to the default action, then the signal again: the process
+        // stops as it would have, with the terminal restored
+        unsafe {
+            libc::signal(signal, libc::SIG_DFL);
+            libc::raise(signal);
         }
-        let _ = std::io::stdout().flush();
+    }
+
+    /// The terminal as it was, put back when dropped (also on an error, a panic or a
+    /// signal)
+    pub(super) struct RawMode {
+        previous: [libc::sighandler_t; 4],
+    }
+
+    impl RawMode {
+        /// No echo, a key at a time, Ctrl+C read as a key (so the terminal is always
+        /// restored before stopping)
+        pub(super) fn on() -> Result<RawMode> {
+            let fd = libc::STDIN_FILENO;
+            let mut saved: libc::termios = unsafe { std::mem::zeroed() };
+            // SAFETY: tcgetattr fills `saved` for a valid descriptor
+            if unsafe { libc::tcgetattr(fd, &mut saved) } != 0 {
+                bail!("the terminal can't be read: {}", std::io::Error::last_os_error());
+            }
+            let mut raw = saved;
+            raw.c_lflag &= !(libc::ICANON | libc::ECHO | libc::ISIG);
+            raw.c_cc[libc::VMIN] = 1;
+            raw.c_cc[libc::VTIME] = 0;
+            super::restore_on_panic();
+            // SAFETY: nothing reads SAVED while RAW_ON is false
+            unsafe { *std::ptr::addr_of_mut!(SAVED) = saved };
+            RAW_ON.store(true, Ordering::SeqCst);
+            let mut previous = [libc::SIG_DFL; 4];
+            for (slot, signal) in previous.iter_mut().zip(STOPPING) {
+                // SAFETY: installs a handler that only makes async-signal-safe calls
+                *slot = unsafe { libc::signal(signal, on_signal as *const () as libc::sighandler_t) };
+            }
+            // SAFETY: applies a copy of the current settings, changed above
+            if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &raw) } != 0 {
+                let e = std::io::Error::last_os_error();
+                drop(RawMode { previous });
+                bail!("the terminal can't be set: {e}");
+            }
+            Ok(RawMode { previous })
+        }
+    }
+
+    impl Drop for RawMode {
+        fn drop(&mut self) {
+            restore_terminal();
+            for (handler, signal) in self.previous.iter().zip(STOPPING) {
+                // SAFETY: puts back the handlers found in `on`
+                unsafe { libc::signal(signal, *handler) };
+            }
+            let _ = std::io::stdout().flush();
+        }
+    }
+}
+
+/// Raw mode through the console API: no line editing, no echo, Ctrl+C read as a
+/// key, and keys sent as VT sequences (an arrow is `ESC [ A`, as on Linux), so the
+/// same [`key`](super::key) reads them. Output understands the same escape codes.
+#[cfg(windows)]
+mod sys {
+    use std::{
+        io::Write as _,
+        sync::atomic::{AtomicBool, AtomicU32, Ordering},
+    };
+
+    use anyhow::{bail, Result};
+    use windows_sys::Win32::{
+        Foundation::{HANDLE, INVALID_HANDLE_VALUE},
+        System::Console::{
+            GetConsoleMode, GetConsoleScreenBufferInfo, GetStdHandle, SetConsoleCtrlHandler,
+            SetConsoleMode, WriteConsoleW, CONSOLE_SCREEN_BUFFER_INFO, ENABLE_ECHO_INPUT,
+            ENABLE_LINE_INPUT, ENABLE_PROCESSED_INPUT, ENABLE_VIRTUAL_TERMINAL_INPUT,
+            ENABLE_VIRTUAL_TERMINAL_PROCESSING, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+        },
+    };
+
+    fn handle(which: u32) -> Option<HANDLE> {
+        // SAFETY: GetStdHandle only reads the process's standard handles
+        let h = unsafe { GetStdHandle(which) };
+        (!h.is_null() && h != INVALID_HANDLE_VALUE).then_some(h)
+    }
+
+    /// The console window's size: (rows, columns), or a safe guess
+    pub(super) fn terminal_size() -> (usize, usize) {
+        let Some(out) = handle(STD_OUTPUT_HANDLE) else {
+            return (24, 80);
+        };
+        // SAFETY: fills a CONSOLE_SCREEN_BUFFER_INFO for a console handle
+        let mut info: CONSOLE_SCREEN_BUFFER_INFO = unsafe { std::mem::zeroed() };
+        if unsafe { GetConsoleScreenBufferInfo(out, &mut info) } == 0 {
+            return (24, 80);
+        }
+        let w = info.srWindow;
+        let rows = i32::from(w.Bottom) - i32::from(w.Top) + 1;
+        let cols = i32::from(w.Right) - i32::from(w.Left) + 1;
+        if rows > 0 && cols > 0 {
+            (rows as usize, cols as usize)
+        } else {
+            (24, 80)
+        }
+    }
+
+    /// The console's modes before raw mode, while it is on (for the panic hook and
+    /// the console control handler, which can't take a lock)
+    static RAW_ON: AtomicBool = AtomicBool::new(false);
+    static SAVED_IN: AtomicU32 = AtomicU32::new(0);
+    static SAVED_OUT: AtomicU32 = AtomicU32::new(0);
+
+    /// Put the console back, once: from the normal path, a panic or a control event
+    pub(super) fn restore_terminal() {
+        if RAW_ON.swap(false, Ordering::SeqCst) {
+            if let (Some(input), Some(out)) = (handle(STD_INPUT_HANDLE), handle(STD_OUTPUT_HANDLE)) {
+                // SAFETY: sets the modes read in `on` back, on the process's console
+                unsafe {
+                    SetConsoleMode(input, SAVED_IN.load(Ordering::SeqCst));
+                    let show: Vec<u16> = "\x1b[?25h".encode_utf16().collect();
+                    WriteConsoleW(out, show.as_ptr(), show.len() as u32, std::ptr::null_mut(), std::ptr::null());
+                    SetConsoleMode(out, SAVED_OUT.load(Ordering::SeqCst));
+                }
+            }
+        }
+    }
+
+    /// Ctrl+Break, the console closing, log-off, shutdown: put the console back,
+    /// then let Windows go on as it would have (FALSE: not handled here)
+    unsafe extern "system" fn on_control(_event: u32) -> i32 {
+        restore_terminal();
+        0
+    }
+
+    /// The console as it was, put back when dropped (also on an error, a panic or a
+    /// control event)
+    pub(super) struct RawMode;
+
+    impl RawMode {
+        pub(super) fn on() -> Result<RawMode> {
+            let (Some(input), Some(out)) = (handle(STD_INPUT_HANDLE), handle(STD_OUTPUT_HANDLE))
+            else {
+                bail!("no console");
+            };
+            let (mut in_mode, mut out_mode) = (0u32, 0u32);
+            // SAFETY: GetConsoleMode writes one u32 for a console handle
+            if unsafe { GetConsoleMode(input, &mut in_mode) } == 0
+                || unsafe { GetConsoleMode(out, &mut out_mode) } == 0
+            {
+                bail!("the console can't be read: {}", std::io::Error::last_os_error());
+            }
+            super::restore_on_panic();
+            SAVED_IN.store(in_mode, Ordering::SeqCst);
+            SAVED_OUT.store(out_mode, Ordering::SeqCst);
+            RAW_ON.store(true, Ordering::SeqCst);
+            // SAFETY: registers a handler that only restores the console modes
+            unsafe { SetConsoleCtrlHandler(Some(on_control), 1) };
+            let raw_in = (in_mode & !(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_PROCESSED_INPUT))
+                | ENABLE_VIRTUAL_TERMINAL_INPUT;
+            // SAFETY: sets modes on the process's console handles
+            if unsafe { SetConsoleMode(input, raw_in) } == 0
+                || unsafe { SetConsoleMode(out, out_mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) } == 0
+            {
+                let e = std::io::Error::last_os_error();
+                drop(RawMode);
+                bail!("the console can't be set: {e}");
+            }
+            Ok(RawMode)
+        }
+    }
+
+    impl Drop for RawMode {
+        fn drop(&mut self) {
+            let _ = std::io::stdout().flush();
+            restore_terminal();
+            // SAFETY: removes the handler added in `on`
+            unsafe { SetConsoleCtrlHandler(Some(on_control), 0) };
+        }
     }
 }
 
@@ -234,13 +368,13 @@ pub(crate) fn pick(title: &str, items: &[String], mut selected: usize) -> Result
         bail!("nothing to pick from");
     }
     selected = selected.min(items.len() - 1);
-    let (rows, width) = terminal_size();
+    let (rows, width) = sys::terminal_size();
     // The title, the help line and a spare line stay on screen with the list
     let window = rows.saturating_sub(3).clamp(1, items.len());
     let mut top = scrolled(0, selected, window, items.len());
     let lines = window + 1;
     let mut out = std::io::stdout();
-    let raw = RawMode::on()?;
+    let raw = sys::RawMode::on()?;
     let title = printable(title);
     // Hide the cursor while the list is shown
     write!(
@@ -251,7 +385,9 @@ pub(crate) fn pick(title: &str, items: &[String], mut selected: usize) -> Result
     )?;
     out.flush()?;
     let mut input = std::io::stdin().lock();
-    let mut buf = [0u8; 8];
+    // Large enough for a whole escape sequence in one read: Rust reads a Windows
+    // console at most `len / 3` UTF-16 units at a time (8 bytes would split `ESC [ A`)
+    let mut buf = [0u8; 64];
     let picked = loop {
         let n = input.read(&mut buf)?;
         if n == 0 {

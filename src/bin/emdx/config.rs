@@ -1,6 +1,7 @@
 //! Saved CLI settings: named displays (`emdx add <name>`) and a default.
 //!
-//! Stored as JSON at `$EMDX_CONFIG`, else `$XDG_CONFIG_HOME/emdx/config.json`,
+//! Stored as JSON at `$EMDX_CONFIG`, else `$XDG_CONFIG_HOME/emdx/config.json`
+//! (on Windows `%APPDATA%\emdx\config.json`),
 //! else `~/.config/emdx/config.json`, readable only by the owner (it holds PINs).
 //!
 //! ```json
@@ -297,11 +298,12 @@ pub fn path_from(
         return Some(p);
     }
     if let Some(xdg) = non_empty(xdg_config_home) {
-        return Some(xdg.join("emdx/config.json"));
+        return Some(xdg.join("emdx").join("config.json"));
     }
-    non_empty(home).map(|h| h.join(".config/emdx/config.json"))
+    non_empty(home).map(|h| h.join(".config").join("emdx").join("config.json"))
 }
 
+#[cfg(not(windows))]
 pub fn default_path() -> Result<PathBuf> {
     let var = |k: &str| std::env::var(k).ok();
     path_from(
@@ -310,6 +312,19 @@ pub fn default_path() -> Result<PathBuf> {
         var("HOME").as_deref(),
     )
     .context("cannot locate a config folder: set EMDX_CONFIG or HOME")
+}
+
+/// `%APPDATA%\emdx\config.json` (APPDATA is Windows' XDG_CONFIG_HOME: the user's
+/// roaming settings, private to them), unless EMDX_CONFIG says otherwise
+#[cfg(windows)]
+pub fn default_path() -> Result<PathBuf> {
+    let var = |k: &str| std::env::var(k).ok();
+    path_from(
+        var("EMDX_CONFIG").as_deref(),
+        var("APPDATA").as_deref(),
+        None,
+    )
+    .context("cannot locate a config folder: set EMDX_CONFIG or APPDATA")
 }
 
 /// An empty config when nothing has been saved yet.

@@ -564,20 +564,22 @@ pub(crate) fn set_cookie(token: Option<&str>, remember: bool, secure: bool) -> S
 /// Change the accounts file in one go, under a lock shared by every emdx process
 /// (`emdx users` and `emdx serve`): two changes at the same time are both kept
 pub(crate) fn update<T>(path: &Path, change: impl FnOnce(&mut Accounts) -> Result<T>) -> Result<T> {
-    use std::os::unix::{fs::OpenOptionsExt as _, io::AsRawFd as _};
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .mode(0o600)
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).truncate(false).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let lock = options
         .open(path.with_extension("json.lock"))
         .with_context(|| format!("locking {}", path.display()))?;
-    // SAFETY: flock on a descriptor this function owns; released when `lock` closes
-    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
-        bail!("locking {}: {}", path.display(), std::io::Error::last_os_error());
+    // flock on Unix, LockFileEx on Windows; released when `lock` closes
+    if let Err(e) = lock.lock() {
+        bail!("locking {}: {e}", path.display());
     }
     let mut accounts = Accounts::load(path)?;
     let out = change(&mut accounts)?;
@@ -729,7 +731,6 @@ mod tests {
 
     #[test]
     fn accounts_are_saved_hashed_and_private() {
-        use std::os::unix::fs::PermissionsExt as _;
         let dir = tempfile::tempdir().unwrap();
         let file = path(&dir.path().join("config.json"));
         let mut accounts = Accounts::load(&file).unwrap();
@@ -740,8 +741,12 @@ mod tests {
 
         let text = std::fs::read_to_string(&file).unwrap();
         assert!(!text.contains("correct horse"), "never the password itself");
-        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
 
         let loaded = Accounts::load(&file).unwrap();
         assert!(loaded.check("alice", "correct horse"));
@@ -891,7 +896,6 @@ mod tests {
 
     #[test]
     fn remembered_sessions_last_30_days_and_outlive_a_restart() {
-        use std::os::unix::fs::PermissionsExt as _;
         let dir = tempfile::tempdir().unwrap();
         let store = sessions_path(&dir.path().join("config.json"));
         let mut accounts = Accounts::default();
@@ -904,8 +908,12 @@ mod tests {
         let text = std::fs::read_to_string(&store).unwrap();
         assert!(!text.contains(&kept) && !text.contains(&brief));
         assert!(text.contains(&fingerprint(&kept)) && !text.contains(&fingerprint(&brief)));
-        let mode = std::fs::metadata(&store).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&store).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
 
         // A restart: the remembered one is still there, the other is gone
         let restarted = Sessions::with_store(store.clone());

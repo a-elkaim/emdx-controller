@@ -549,6 +549,7 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
 }
 
 /// Ctrl+C, or the terminal closing (SIGHUP), or a service stop (SIGTERM)
+#[cfg(unix)]
 async fn stop_signal() {
     use tokio::signal::unix::{signal, SignalKind};
     let wait = |kind| async move {
@@ -563,6 +564,33 @@ async fn stop_signal() {
         _ = tokio::signal::ctrl_c() => {}
         _ = wait(SignalKind::terminate()) => {}
         _ = wait(SignalKind::hangup()) => {}
+    }
+}
+
+/// Ctrl+C or Ctrl+Break, or the console window closing, or the user logging off or
+/// Windows shutting down. Windows ends the process ~5 s after a close, log-off or
+/// shutdown event: enough to forget the URL file and stop serving.
+#[cfg(windows)]
+async fn stop_signal() {
+    use tokio::signal::windows;
+    macro_rules! wait {
+        ($listen:expr) => {
+            async {
+                match $listen {
+                    Ok(mut s) => {
+                        s.recv().await;
+                    }
+                    Err(_) => std::future::pending::<()>().await,
+                }
+            }
+        };
+    }
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = wait!(windows::ctrl_break()) => {}
+        _ = wait!(windows::ctrl_close()) => {}
+        _ = wait!(windows::ctrl_logoff()) => {}
+        _ = wait!(windows::ctrl_shutdown()) => {}
     }
 }
 
@@ -1889,7 +1917,7 @@ mod ble {
     use crate::history::Entry;
     use emdx_controller::{
         ble::{
-            bluez::{self, BluezLink},
+            platform::{self as bluetooth, DisplayLink},
             proto::{self, StaticIp},
             session::{BleSession, NetworkPlan},
         },
@@ -1898,7 +1926,7 @@ mod ble {
     use tokio_stream::{wrappers::UnboundedReceiverStream, StreamExt};
 
     pub(super) async fn scan(State(app): State<App>) -> ApiResult {
-        let found = bluez::scan(Duration::from_secs(8)).await?;
+        let found = bluetooth::scan(Duration::from_secs(8)).await?;
         let saved = app.load()?;
         let list: Vec<Value> = found
             .into_iter()
@@ -2189,10 +2217,10 @@ mod ble {
             Some(a) => a,
             None => {
                 say("🔍 Looking for displays in Bluetooth setup mode...");
-                let found: Vec<_> = bluez::scan(Duration::from_secs(8))
+                let found: Vec<_> = bluetooth::scan(Duration::from_secs(8))
                     .await?
                     .into_iter()
-                    .filter(bluez::Found::in_setup_mode)
+                    .filter(emdx_controller::ble::Found::in_setup_mode)
                     .collect();
                 match found.as_slice() {
                     [one] => one.address.clone(),
@@ -2263,7 +2291,7 @@ mod ble {
 
         say(&format!("🔗 Connecting to {address} over Bluetooth..."));
         let link =
-            BluezLink::connect(&address, plan.pin.parse().ok(), Duration::from_secs(30)).await?;
+            DisplayLink::connect(&address, plan.pin.parse().ok(), Duration::from_secs(30)).await?;
         let mut session = BleSession::new(link);
         let phase = provision::network_phase(&mut session, &plan, timing, &mut progress).await;
         session.into_link().close().await;
@@ -3248,9 +3276,14 @@ mod tests {
                 .json(&json!({ "user": user, "password": password }))
                 .send()
         };
-        // A huge request: refused before it is read
-        let r = login("u".repeat(1_000_000), "x").await.unwrap();
-        assert_eq!(r.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        // A huge request: refused before it is read. Windows resets a connection
+        // closed with unread data, which can abort the upload before the client
+        // reads the 413: refused all the same.
+        match login("u".repeat(1_000_000), "x").await {
+            Ok(r) => assert_eq!(r.status(), StatusCode::PAYLOAD_TOO_LARGE),
+            Err(e) if cfg!(windows) && e.is_request() => {}
+            Err(e) => panic!("{e}"),
+        }
         // Not a possible name: refused, and nothing recorded
         let r = login("not a name!".into(), "whatever").await.unwrap();
         assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
@@ -3431,6 +3464,7 @@ mod tests {
 
     /// Also hands back the server's state, to hold a display's lock in a test
     async fn start_app() -> (String, tempfile::TempDir, App) {
+        emdx_controller::cms::listen_on_loopback_only();
         let dir = tempfile::tempdir().unwrap();
         let thumb_dir = dir.path().join("thumbnails");
         let app = App {

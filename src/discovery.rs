@@ -107,7 +107,8 @@ pub fn mac_from_proc_arp(table: &str, host: &str) -> Option<String> {
     })
 }
 
-/// Find a MAC in `arp -n` output.
+/// Find a MAC in `arp -n` output (Linux: `aa:bb:…`) or `arp -a` output (Windows:
+/// `aa-bb-…`).
 pub fn mac_from_arp_output(output: &str) -> Option<String> {
     output
         .split_whitespace()
@@ -127,10 +128,12 @@ pub async fn lookup_mac(host: &str) -> Option<String> {
             return Some(mac);
         }
     }
+    // `arp -n <ip>` on Linux; `arp -a <ip>` on Windows, whose `-n` is something else
+    let flag = if cfg!(windows) { "-a" } else { "-n" };
     let out = timeout(
         Duration::from_secs(5),
         tokio::process::Command::new("arp")
-            .args(["-n", host])
+            .args([flag, host])
             .output(),
     )
     .await
@@ -149,7 +152,7 @@ pub async fn is_port_open(host: &str, port: u16, wait: Duration) -> bool {
 /// Broadcast M-SEARCH (repeated every second — UDP is lossy) and collect the
 /// first `(location, server)` reply per responding host.
 async fn ssdp_search(wait: Duration) -> std::io::Result<HashMap<String, String>> {
-    let socket = UdpSocket::bind("0.0.0.0:0").await?;
+    let socket = UdpSocket::bind(SocketAddr::new(crate::cms::listen_ip(), 0)).await?;
     let packet = m_search();
     let target = SocketAddr::new(IpAddr::V4(SSDP_ADDR), SSDP_PORT);
     let mut responses = HashMap::new();
@@ -296,6 +299,15 @@ mod tests {
             Some("B0:F2:F6:55:0D:0B")
         );
         assert_eq!(mac_from_arp_output("no entry"), None);
+        // Windows: `arp -a 192.168.1.34`
+        let windows = "\r\nInterface: 192.168.1.10 --- 0xb\r\n  Internet Address      \
+                       Physical Address      Type\r\n  192.168.1.34          \
+                       b0-f2-f6-55-0d-0b     dynamic   \r\n";
+        assert_eq!(
+            mac_from_arp_output(windows).as_deref(),
+            Some("B0:F2:F6:55:0D:0B")
+        );
+        assert_eq!(mac_from_arp_output("No ARP Entries Found.\r\n"), None);
     }
 
     #[test]

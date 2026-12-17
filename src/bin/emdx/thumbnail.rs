@@ -298,12 +298,53 @@ async fn report(upload: Upload, degrees: u16, as_json: bool, open: bool) -> Resu
     Ok(())
 }
 
-/// Hand the file to the desktop's viewer (`xdg-open`, or whatever `EMDX_OPENER` says).
+/// Hand the file to the desktop's viewer: whatever `EMDX_OPENER` says, else
+/// `xdg-open` on Linux, the default app for JPEG files on Windows.
 fn open_in_viewer(path: &std::path::Path) -> Result<()> {
-    let command_line = std::env::var("EMDX_OPENER")
+    let Some(command_line) = std::env::var("EMDX_OPENER")
         .ok()
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "xdg-open".to_string());
+    else {
+        return open_with_default_app(path);
+    };
+    run_viewer(&command_line, path)
+}
+
+#[cfg(not(windows))]
+fn open_with_default_app(path: &std::path::Path) -> Result<()> {
+    run_viewer("xdg-open", path)
+}
+
+/// Like double-clicking the file in Explorer (ShellExecute "open"): returns once the
+/// viewer has started
+#[cfg(windows)]
+fn open_with_default_app(path: &std::path::Path) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+    let wide = |s: &std::ffi::OsStr| s.encode_wide().chain([0]).collect::<Vec<u16>>();
+    let file = wide(path.as_os_str());
+    let verb = wide("open".as_ref());
+    // SAFETY: both strings are NUL-terminated UTF-16 that outlive the call
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    // Above 32 is success; below, an error code
+    if result as usize <= 32 {
+        bail!("Windows couldn't open it (error {})", result as usize);
+    }
+    Ok(())
+}
+
+/// Run `command_line` (a program and its arguments, split at spaces) on `path`,
+/// and wait for it
+fn run_viewer(command_line: &str, path: &std::path::Path) -> Result<()> {
     let mut words = command_line.split_whitespace();
     let program = words.next().context("EMDX_OPENER is empty")?;
     let mut child = std::process::Command::new(program)

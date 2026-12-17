@@ -4,6 +4,24 @@ What changed in each version of emdx-controller (`emdx`). The format follows [Ke
 
 ## [Unreleased]
 
+### Added
+
+- **Windows support** (Windows 10/11, x86_64 and arm64), with release archives `emdx-<version>-x86_64-windows.zip` and `emdx-<version>-aarch64-windows.zip` (`emdx.exe`, needing no Visual C++ runtime). Everything works as on Linux:
+  - Bluetooth setup through the Windows Bluetooth APIs: scanning, pairing answered by `emdx` with the display's PIN (no Windows dialog), the pairing removed afterwards. The display's replies are read through the Win32 GATT API, as its setup characteristic indicates without a CCCD, which WinRT ignores.
+  - The arrow-key lists in the Windows console, and colours and spinners in the classic console too.
+  - Settings in `%APPDATA%\emdx\`; `emdx serve` stops cleanly on Ctrl+C, Ctrl+Break, the window closing, log-off and shutdown.
+  - `thumbnail --open` opens the default image viewer; MAC addresses are read from `arp -a`.
+
+### Changed
+
+- The release workflow also tests (with and without Bluetooth; clippy and the minimum Rust version on x86_64) and builds on Windows, x86_64 and arm64.
+- Tests listen on 127.0.0.1 only, so no firewall asks about the test programs.
+- The accounts file lock uses the standard library's file locks (`flock` on Linux, as before).
+
+### Fixed
+
+- Builds without Bluetooth (`--no-default-features`) no longer fail clippy over the arrow-key list, which only the Bluetooth setup uses.
+
 ## [1.2.0] - 2026-12-17
 
 ### Added
