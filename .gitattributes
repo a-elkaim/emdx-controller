@@ -1,0 +1,7 @@
+# LF everywhere, also in Windows checkouts (core.autocrlf): the web UI files are
+# built into the binary, and a test reads serve.rs itself
+* text=auto eol=lf
+*.ttf binary
+*.png binary
+*.jpeg binary
+*.jpg binary

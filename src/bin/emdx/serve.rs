@@ -3193,7 +3193,8 @@ mod tests {
 
     /// The route paths `router` declares, read from this file
     fn declared_paths() -> std::collections::BTreeSet<String> {
-        let source = include_str!("serve.rs");
+        // As checked out: CRLF line endings on Windows unless .gitattributes applied
+        let source = include_str!("serve.rs").replace("\r\n", "\n");
         let start = source.find("fn router(app: App) -> Router {").unwrap();
         let body = &source[start..];
         let body = &body[..body.find("\n}\n").unwrap()];
