@@ -7,6 +7,11 @@ What changed in each version of emdx-controller (`emdx`). The format follows [Ke
 ### Added
 
 - `--config-dir <folder>`, for every command: keeps the saved displays and what goes next to them (web accounts, history, thumbnails, slideshows, certificate) in that folder. It wins over `EMDX_CONFIG`, which names the settings file.
+- The web page offers to create the admin account from **another computer** too, such as when `emdx serve` runs on a device without a screen. It then asks for the setup code `emdx serve` prints when it starts without any account; before, the offer only showed on the computer running it.
+
+### Changed
+
+- **Don't ask me again**, on the web page's offer to create an admin account, is kept in a cookie (for a year) instead of the browser's local storage: ticked in an earlier version, it is asked once more.
 
 ## [1.2.1] - 2026-12-22
 

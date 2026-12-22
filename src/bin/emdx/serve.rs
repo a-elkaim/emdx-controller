@@ -101,6 +101,8 @@ struct App {
     /// What the command line sends with what it tells this server (written to
     /// `serve.url`, readable by this user only)
     cli_key: Arc<str>,
+    /// What another computer must send to create the first account ([`new_setup_code`])
+    setup_code: Arc<str>,
     /// The host names API requests may carry (see [`access::check_origin`])
     allowed_hosts: Arc<Vec<String>>,
     /// The session cookie is `Secure` (`--secure-cookie`)
@@ -461,6 +463,7 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
             crate::accounts::sessions_path(&config_path_for_sessions),
         )),
         cli_key: new_key().into(),
+        setup_code: new_setup_code().into(),
         allowed_hosts: Arc::new(access::allowed_hosts(&allowed_extra)),
         secure_cookie: args.secure_cookie,
     };
@@ -505,6 +508,13 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
         "🌐 emdx web UI on http://{addr} (displays: {})",
         app.config_path.display()
     );
+    if app.accounts().is_ok_and(|a| a.is_empty()) {
+        emdx_controller::say!(
+            "🔑 No account yet: the page offers to create the admin account. From another \
+             computer, it asks for this setup code: {}",
+            app.setup_code
+        );
+    }
     // Where the command line finds this server, to show what it sends (see
     // `crate::tell_serve`); gone when the server stops
     let url_file = serve_url_file(&app.config_path);
@@ -902,6 +912,19 @@ async fn features() -> Json<Value> {
 /// 128 random bits as hex: the command line's key
 fn new_key() -> String {
     uuid::Uuid::new_v4().simple().to_string()
+}
+
+/// The code printed when the server starts, asked for to create the first account from
+/// another computer: 50 random bits, too many to guess, in letters and digits that
+/// aren't mistaken for one another (`XXXXX-XXXXX`)
+fn new_setup_code() -> String {
+    const LETTERS: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+    // The low 62 bits of a v4 UUID are all random
+    let random = uuid::Uuid::new_v4().as_u128();
+    let code: String = (0..10)
+        .map(|i| char::from(LETTERS[(random >> (i * 5)) as usize % 32]))
+        .collect();
+    format!("{}-{}", &code[..5], &code[5..])
 }
 
 // ─── Saved displays ──────────────────────────────────────────────────────────
@@ -2804,7 +2827,7 @@ mod tests {
         let (url, dir) = start().await;
         let c = client();
         let me: Value = c.get(format!("{url}/api/me")).send().await.unwrap().json().await.unwrap();
-        assert_eq!(me, json!({ "accounts": false, "user": null, "admin": true, "historyDays": 14, "canCreateFirst": true }));
+        assert_eq!(me, json!({ "accounts": false, "user": null, "admin": true, "historyDays": 14, "canCreateFirst": true, "needsSetupCode": false }));
         let r = c
             .post(format!("{url}/api/displays"))
             .json(&json!({ "name": "lobby", "host": "192.0.2.1", "pin": "123456", "verify": false }))
@@ -2838,7 +2861,7 @@ mod tests {
         assert_eq!(r.json::<Value>().await.unwrap()["reason"], "login");
         // What the login page needs stays open
         let me: Value = c.get(format!("{url}/api/me")).send().await.unwrap().json().await.unwrap();
-        assert_eq!(me, json!({ "accounts": true, "user": null, "admin": false, "historyDays": 14, "canCreateFirst": false }));
+        assert_eq!(me, json!({ "accounts": true, "user": null, "admin": false, "historyDays": 14, "canCreateFirst": false, "needsSetupCode": false }));
         assert!(c.get(format!("{url}/")).send().await.unwrap().status().is_success());
 
         let r = c
@@ -2999,7 +3022,8 @@ mod tests {
                 .json(&json!({ "user": user, "password": password }))
                 .send()
         };
-        // Forwarded through a proxy: not treated as direct from this computer
+        // Forwarded through a proxy: not treated as direct from this computer, so the
+        // setup code is needed
         let me: Value = c
             .get(format!("{url}/api/me"))
             .header("x-forwarded-for", "198.51.100.7")
@@ -3009,15 +3033,17 @@ mod tests {
             .json()
             .await
             .unwrap();
-        assert_eq!(me["canCreateFirst"], false);
-        let r = c
-            .post(format!("{url}/api/admin/first-account"))
-            .header("x-forwarded-for", "198.51.100.7")
-            .json(&json!({ "user": "mallory", "password": "correct horse" }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+        assert_eq!((&me["canCreateFirst"], &me["needsSetupCode"]), (&json!(true), &json!(true)));
+        for code in [json!(null), json!(""), json!("ABCDE-12346")] {
+            let r = c
+                .post(format!("{url}/api/admin/first-account"))
+                .header("x-forwarded-for", "198.51.100.7")
+                .json(&json!({ "user": "mallory", "password": "correct horse", "setupCode": code }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::FORBIDDEN, "{code}");
+        }
         assert_eq!(create("alice", "short").await.unwrap().status(), StatusCode::BAD_REQUEST);
         assert_eq!(create("bad name!", "long enough").await.unwrap().status(), StatusCode::BAD_REQUEST);
         let r = create("alice", "correct horse").await.unwrap();
@@ -3040,6 +3066,36 @@ mod tests {
         assert_eq!(accounts.users.keys().collect::<Vec<_>>(), ["alice"]);
         let history = crate::history::read(&crate::history::path(&dir.path().join("config.json")), None, 10).unwrap();
         assert_eq!(history[1].action, "Created the first account (admin)");
+    }
+
+    /// From another computer, the setup code printed at start creates the first account,
+    /// and only the first
+    #[tokio::test]
+    async fn the_setup_code_creates_the_first_account_from_elsewhere() {
+        let (url, _dir) = start().await;
+        let c = client();
+        let create = |user: &str, code: &str| {
+            c.post(format!("{url}/api/admin/first-account"))
+                .header("x-forwarded-for", "198.51.100.7")
+                .json(&json!({ "user": user, "password": "correct horse", "setupCode": code }))
+                .send()
+        };
+        // As typed by a person
+        let r = create("alice", " abcde12345 ").await.unwrap();
+        assert!(r.status().is_success());
+        let cookie = session_cookie(&r);
+        let me: Value = c.get(format!("{url}/api/me")).header("cookie", &cookie).send().await.unwrap().json().await.unwrap();
+        assert_eq!((me["user"].as_str(), me["admin"].as_bool()), (Some("alice"), Some(true)));
+        assert_eq!((&me["canCreateFirst"], &me["needsSetupCode"]), (&json!(false), &json!(false)));
+        assert_eq!(create("mallory", "ABCDE-12345").await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[test]
+    fn setup_codes_are_random_and_readable() {
+        let (a, b) = (new_setup_code(), new_setup_code());
+        assert_ne!(a, b);
+        assert_eq!((a.len(), a.find('-')), (11, Some(5)));
+        assert!(a.chars().all(|c| c == '-' || c.is_ascii_digit() || c.is_ascii_uppercase()));
     }
 
     /// Regular users work with the saved displays; admins also manage them, the
@@ -3485,6 +3541,7 @@ mod tests {
             removed: tokio::sync::broadcast::channel(16).0,
             sessions: Arc::default(),
             cli_key: "test-key".into(),
+            setup_code: "ABCDE-12345".into(),
             allowed_hosts: Arc::new(access::allowed_hosts(&[])),
             secure_cookie: false,
         };

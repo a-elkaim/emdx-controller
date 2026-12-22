@@ -98,7 +98,7 @@ Resetting only the settings, erasing only the stored images and pairing mode are
 
 ## Accounts and history
 
-Without any account, the page is open as above, everyone counts as an admin, and on the computer running `emdx serve` (direct loopback, not proxied) the page offers to **set up an admin account** when it opens: a user name and password (twice) create the first account, an admin, and log you in. **Skip** asks again next time, unless **Don't ask me again** is ticked (remembered by that browser); the **Admin panel** offers it again later. From another machine on the network, the first account can't be claimed through the web—create it locally or with `emdx users add <name>`.
+Without any account, the page is open as above, everyone counts as an admin, and the page offers to **set up an admin account** when it opens: a user name and password (twice) create the first account, an admin, and log you in. **Skip** asks again next time, unless **Don't ask me again** is ticked (remembered by that browser for a year, in the `emdx_skip_admin_invite` cookie); the **Admin panel** offers it again later. Opened from another computer than the one running `emdx serve` (or through a proxy), it also asks for the **setup code** that `emdx serve` prints when it starts without any account (a new one each time, not shown with `--quiet`), so that nobody else on the network can claim the first account. `emdx users add <name>` on its computer needs no code.
 
 Once an account exists, there are two types:
 
@@ -145,7 +145,7 @@ The page uses a JSON API under `/api`, which scripts can use too (once accounts 
 | `POST /api/login`, `/api/logout`; `GET /api/me` | `{user, password, remember?}` opens a session (cookie); who is logged in (`accounts`, `user`, `admin`, `historyDays`, `canCreateFirst`) |
 | `GET /api/history` | the history, newest first (`display`, `limit`: 200 by default, at most 2000) |
 | `GET`, `PUT /api/admin/settings` | admins: `historyDays` (1 to 365), and the accounts |
-| `POST /api/admin/first-account` | while no account exists, from this computer only: `{user, password}` creates the first one, an admin, and logs it in |
+| `POST /api/admin/first-account` | while no account exists: `{user, password}` (and `setupCode`, from another computer) creates the first one, an admin, and logs it in |
 | `POST /api/admin/accounts`; `PATCH`, `DELETE /api/admin/accounts/{name}` | admins: add (`{user, password, admin}`), change (`{admin}` and/or `{password}`) or remove an account |
 | `GET /api/events` | server-sent events: `displays` (the saved list changed, here or from the command line: the settings file is checked every 2 seconds), `sent` (an image was just sent to a display), `thumbnail` (one was received), `wifi` (new scan) |
 | `GET /api/ble/scan`, `POST /api/ble/provision` | Bluetooth scan and setup (only when built with Bluetooth) |

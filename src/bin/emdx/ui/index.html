@@ -73,6 +73,8 @@
       <label>Password <span class="muted small">(at least 8 characters)</span>
         <input name="password" type="password" minlength="8" maxlength="72" autocomplete="new-password"></label>
       <label>Enter the password again <input name="again" type="password" autocomplete="new-password"></label>
+      <label id="invite-code" hidden>Setup code <span class="muted small">(printed in the log of <code>emdx serve</code> when it starts)</span>
+        <input name="setupCode" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="XXXXX-XXXXX"></label>
       <label class="check"><input type="checkbox" name="never"><span>Don't ask me again (this browser)</span></label>
       <p class="form-error" hidden></p>
       <div class="actions">

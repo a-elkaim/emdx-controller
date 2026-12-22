@@ -490,7 +490,7 @@ pub(super) async fn logout(State(app): State<App>, req: Request) -> Response {
 }
 
 /// Whether accounts exist, who is logged in, and whether the first account may be
-/// created from here (only from this computer)
+/// created (from another computer, with the setup code)
 pub(super) async fn me(
     State(app): State<App>,
     ConnectInfo(client): ConnectInfo<SocketAddr>,
@@ -503,7 +503,8 @@ pub(super) async fn me(
         "user": user.name,
         "admin": user.admin,
         "historyDays": app.web_settings().history_days,
-        "canCreateFirst": accounts.is_empty() && is_local_request(client.ip(), &headers),
+        "canCreateFirst": accounts.is_empty(),
+        "needsSetupCode": accounts.is_empty() && !is_local_request(client.ip(), &headers),
     })))
 }
 
@@ -556,29 +557,49 @@ pub(super) async fn set_admin_settings(
     ok(format!("The history is now kept {} days", b.history_days))
 }
 
-/// "From this computer only": the first admin account, while none exists, can't be
-/// claimed by someone else on the network
-fn only_from_this_computer() -> ApiError {
+/// The first account's request
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct FirstAccount {
+    user: String,
+    password: String,
+    /// The code `emdx serve` printed when it started, needed from another computer
+    #[serde(default)]
+    setup_code: Option<String>,
+}
+
+/// Whether `given` is the setup code, whatever its letter case, spaces and dash
+fn is_setup_code(given: &str, code: &str) -> bool {
+    let plain = |s: &str| -> String {
+        s.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_uppercase()).collect()
+    };
+    same_secret(&plain(given), &plain(code))
+}
+
+/// From another computer, the first admin account takes the setup code: it can't be
+/// claimed by whoever on the network opens the page first
+fn setup_code_needed() -> ApiError {
     ApiError(
         StatusCode::FORBIDDEN,
-        "the first account can only be created from the computer running emdx serve (open \
-         the page there, at http://127.0.0.1:…), or with `emdx users add <name>` on it"
+        "wrong setup code: from another computer, the first account needs the code emdx serve \
+         printed when it last started (see its log), or `emdx users add <name>` on its computer"
             .into(),
-        Some("local"),
+        Some("setup-code"),
     )
 }
 
 /// The first account, created from the page's invitation while none exists: an
-/// admin, logged in at once. Only from this computer; refused once any account
+/// admin, logged in at once. From another computer, only with the setup code; refused once any account
 /// exists (more are added from the admin panel or with `emdx users`).
 pub(super) async fn first_account(
     State(app): State<App>,
     ConnectInfo(client): ConnectInfo<SocketAddr>,
     headers: axum::http::HeaderMap,
-    Json(b): Json<Login>,
+    Json(b): Json<FirstAccount>,
 ) -> Response {
-    if !is_local_request(client.ip(), &headers) {
-        return only_from_this_computer().into_response();
+    let code_ok = b.setup_code.as_deref().is_some_and(|c| is_setup_code(c, &app.setup_code));
+    if !is_local_request(client.ip(), &headers) && !code_ok {
+        return setup_code_needed().into_response();
     }
     let path = accounts::path(&app.config_path);
     let (user, password) = (b.user.trim().to_string(), b.password);

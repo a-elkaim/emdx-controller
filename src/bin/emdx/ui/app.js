@@ -77,18 +77,22 @@ function showMe(me) {
   $("#btn-logout").title = me.user ? `Logged in as ${me.user}` : "";
 }
 
-const SKIP_ADMIN_INVITE = "emdx.skipAdminInvite";
+/** Cookie of "Don't ask me again" on the invitation below */
+const SKIP_ADMIN_INVITE = "emdx_skip_admin_invite";
 
 /**
  * No account yet: invite to create the first one (an admin), right here. Skipping
- * asks again next time, unless "Don't ask me again" is ticked (this browser).
+ * asks again next time, unless "Don't ask me again" is ticked (a cookie, kept a year).
  */
 function openAdminInvite() {
   const dlg = $("#dlg-invite"), form = $("#form-invite"), err = $(".form-error", form);
   form.reset();
   err.hidden = true;
+  // Opened from another computer than the server's
+  const needsCode = !!state.me?.needsSetupCode;
+  $("#invite-code").hidden = !needsCode;
   $("#invite-skip").onclick = () => {
-    if (form.elements.never.checked) localStorageSet(SKIP_ADMIN_INVITE, "1");
+    if (form.elements.never.checked) document.cookie = `${SKIP_ADMIN_INVITE}=1; Path=/; Max-Age=31536000; SameSite=Strict`;
     dlg.close();
   };
   form.onsubmit = async (e) => {
@@ -97,10 +101,11 @@ function openAdminInvite() {
     const user = f.get("user").trim(), password = f.get("password");
     const problem = !user ? "Enter a user name."
       : password.length < 8 ? "The password needs at least 8 characters."
-      : password !== f.get("again") ? "The two passwords differ." : null;
+      : password !== f.get("again") ? "The two passwords differ."
+      : needsCode && !f.get("setupCode").trim() ? "Enter the setup code." : null;
     if (problem) { err.textContent = problem; err.hidden = false; return; }
     try {
-      await api("POST", "/api/admin/first-account", { user, password });
+      await api("POST", "/api/admin/first-account", { user, password, setupCode: f.get("setupCode") });
       // Logged in already: the page now runs with the account
       location.reload();
     } catch (ex) {
@@ -262,6 +267,8 @@ async function adminAccounts(box) {
         <label>Password <input name="password" type="password" required minlength="8" maxlength="72" autocomplete="new-password"></label>
         <label>Type <select name="admin"><option value="false">Regular user</option><option value="true">Admin</option></select></label>
       </div>
+      ${!panel.accounts.length && state.me?.needsSetupCode ? `<label>Setup code <span class="muted small">(printed in the log of <code>emdx serve</code> when it starts)</span>
+        <input name="setupCode" required autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="XXXXX-XXXXX"></label>` : ""}
       <p class="form-error" hidden></p>
       <div class="actions left"><button type="submit" class="btn accent">Add the account</button></div>
     </form>`;
@@ -274,7 +281,7 @@ async function adminAccounts(box) {
     const body = { user: f.get("user").trim(), password: f.get("password"), admin: f.get("admin") === "true" };
     try {
       // No account yet: this one is the first (always an admin), logged in at once
-      if (!panel.accounts.length) { await api("POST", "/api/admin/first-account", body); location.reload(); return; }
+      if (!panel.accounts.length) { await api("POST", "/api/admin/first-account", { ...body, setupCode: f.get("setupCode") }); location.reload(); return; }
       toast((await api("POST", "/api/admin/accounts", body)).message);
       add.reset();
       panel = await api("GET", "/api/admin/settings");
@@ -291,8 +298,8 @@ function renderAccounts(accounts) {
   const body = $("#admin-accounts");
   if (!accounts.length) {
     body.innerHTML = `<tr><td class="muted">None: this web interface needs no login, and everyone can
-      use the admin panel. The first account is an admin, and you are logged in with it; it can only be
-      added on the computer running <code>emdx serve</code> (or with <code>emdx users add</code> there).</td></tr>`;
+      use the admin panel. The first account is an admin, and you are logged in with it; from another
+      computer than the one running <code>emdx serve</code>, it takes the setup code printed in its log.</td></tr>`;
     return;
   }
   const me = state.me?.user;
@@ -2395,8 +2402,7 @@ function openAbout() {
     const me = await api("GET", "/api/me");
     showMe(me);
     if (me.accounts && !me.user) { showLogin(); return; }
-    // The first account can only be created on the computer running emdx serve
-    if (me.canCreateFirst && localStorageGet(SKIP_ADMIN_INVITE) !== "1") openAdminInvite();
+    if (me.canCreateFirst && !document.cookie.split("; ").includes(`${SKIP_ADMIN_INVITE}=1`)) openAdminInvite();
   } catch { /* older server */ }
   try {
     const f = await api("GET", "/api/features");
