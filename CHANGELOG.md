@@ -4,6 +4,8 @@ What changed in each version of emdx-controller (`emdx`). The format follows [Ke
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-22
+
 ### Added
 
 - `--config-dir <folder>`, for every command: keeps the saved displays and what goes next to them (web accounts, history, thumbnails, slideshows, certificate) in that folder. It wins over `EMDX_CONFIG`, which names the settings file.
@@ -103,7 +105,8 @@ What changed in each version of emdx-controller (`emdx`). The format follows [Ke
 
 First release: the `emdx` command line and the `emdx serve` web interface for EMDX e-paper displays: setup over Bluetooth, images, slideshows and schedules, thumbnails, display settings, sleep and wake, resets, for Linux on x86_64 and arm64.
 
-[Unreleased]: https://github.com/a-elkaim/emdx-controller/compare/v1.2.1...HEAD
+[Unreleased]: https://github.com/a-elkaim/emdx-controller/compare/v1.3.0...HEAD
+[1.3.0]: https://github.com/a-elkaim/emdx-controller/compare/v1.2.1...v1.3.0
 [1.2.1]: https://github.com/a-elkaim/emdx-controller/compare/v1.2.0...v1.2.1
 [1.2.0]: https://github.com/a-elkaim/emdx-controller/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/a-elkaim/emdx-controller/compare/v1.0.0...v1.1.0
