@@ -28,9 +28,11 @@ use std::{
     io::{self, IsTerminal, Write},
     path::PathBuf,
     sync::{
-        atomic::{AtomicBool, AtomicU32, Ordering},
-        Mutex,
+        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
+        mpsc::{sync_channel, Receiver, SyncSender},
+        Mutex, OnceLock,
     },
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result};
@@ -75,6 +77,9 @@ pub struct Options {
     /// Also print the `beginning of emdx log` line on the console (for the
     /// long-running `emdx serve`; the log file always gets it).
     pub console_banner: bool,
+    /// Write to the console from a thread of its own, so a console that stops taking
+    /// output can't block the caller (for `emdx serve`; see [`flush_console`]).
+    pub console_thread: bool,
 }
 
 /// logcat opens a fresh buffer with a `--------- beginning of main ---------` line. We
@@ -184,7 +189,91 @@ pub fn init(opts: Options) -> Result<()> {
     if opts.console_banner && !opts.quiet {
         eprintln!("{}", banner());
     }
+    if opts.console_thread {
+        CONSOLE.get_or_init(|| BackgroundWriter::new(io::stderr(), CONSOLE_QUEUE));
+    }
     Ok(())
+}
+
+// ─── Console thread ──────────────────────────────────────────────────────────
+
+/// Lines kept for a console that takes no output, before the next ones are dropped
+const CONSOLE_QUEUE: usize = 4096;
+/// The console's thread, when [`Options::console_thread`] asked for one
+static CONSOLE: OnceLock<BackgroundWriter> = OnceLock::new();
+
+enum ToWrite {
+    Line(Vec<u8>),
+    /// Answered once everything queued before it is written
+    Flush(SyncSender<()>),
+}
+
+/// Writes lines from its own thread. A terminal can stop taking output for as long as
+/// the user likes (text being selected in the Windows console, Ctrl+S on Linux), and
+/// the write blocks meanwhile: on the server's threads, that froze every request.
+struct BackgroundWriter {
+    queue: SyncSender<ToWrite>,
+    dropped: AtomicUsize,
+}
+
+impl BackgroundWriter {
+    fn new(out: impl Write + Send + 'static, capacity: usize) -> Self {
+        let (queue, lines) = sync_channel(capacity);
+        std::thread::spawn(move || Self::run(out, lines));
+        BackgroundWriter { queue, dropped: AtomicUsize::new(0) }
+    }
+
+    fn run(mut out: impl Write, lines: Receiver<ToWrite>) {
+        for next in lines {
+            match next {
+                ToWrite::Line(line) => {
+                    let _ = out.write_all(&line);
+                }
+                ToWrite::Flush(done) => {
+                    let _ = out.flush();
+                    let _ = done.try_send(());
+                }
+            }
+        }
+    }
+
+    /// Queue a line, never waiting: with the queue full it is dropped, and the next
+    /// line that fits says how many were
+    fn line(&self, line: &[u8]) {
+        let dropped = self.dropped.swap(0, Ordering::Relaxed);
+        let mut text = Vec::with_capacity(line.len());
+        if dropped > 0 {
+            text.extend_from_slice(
+                format!("--------- {dropped} log lines not shown (the console was paused) ---------\n")
+                    .as_bytes(),
+            );
+        }
+        text.extend_from_slice(line);
+        if self.queue.try_send(ToWrite::Line(text)).is_err() {
+            self.dropped.fetch_add(dropped + 1, Ordering::Relaxed);
+        }
+    }
+
+    /// Wait for the lines queued so far to be written, at most `patience`
+    fn flush(&self, patience: Duration) {
+        let deadline = Instant::now() + patience;
+        let (done, written) = sync_channel(1);
+        while self.queue.try_send(ToWrite::Flush(done.clone())).is_err() {
+            if Instant::now() >= deadline {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = written.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+    }
+}
+
+/// Before the process ends: let the console thread, if there is one, write what it
+/// still has (for a moment only, as the console may be taking no output)
+pub fn flush_console() {
+    if let Some(console) = CONSOLE.get() {
+        console.flush(Duration::from_millis(500));
+    }
 }
 
 // ─── Waiting animation ───────────────────────────────────────────────────────
@@ -293,6 +382,10 @@ struct ConsoleWriter;
 
 impl Write for ConsoleWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if let Some(console) = CONSOLE.get() {
+            console.line(buf);
+            return Ok(buf.len());
+        }
         // Under the lock: the ticker can't draw in the middle of this line
         let _spinning = SPINNER.lock().unwrap_or_else(|e| e.into_inner());
         erase_spinner();
@@ -300,12 +393,19 @@ impl Write for ConsoleWriter {
     }
 
     fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
+        if let Some(console) = CONSOLE.get() {
+            console.line(buf);
+            return Ok(());
+        }
         let _spinning = SPINNER.lock().unwrap_or_else(|e| e.into_inner());
         erase_spinner();
         io::stderr().lock().write_all(buf)
     }
 
     fn flush(&mut self) -> io::Result<()> {
+        if CONSOLE.get().is_some() {
+            return Ok(());
+        }
         io::stderr().flush()
     }
 }
@@ -418,6 +518,46 @@ impl Write for FileHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A console that takes no output while the test holds `paused`
+    #[derive(Clone, Default)]
+    struct Console {
+        paused: std::sync::Arc<Mutex<()>>,
+        shown: std::sync::Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl Write for Console {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let _paused = self.paused.lock().unwrap();
+            self.shown.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_paused_console_does_not_block_logging() {
+        let console = Console::default();
+        let writer = BackgroundWriter::new(console.clone(), 4);
+        let paused = console.paused.lock().unwrap();
+        // Returns although nothing can be written (this test would hang otherwise)
+        for i in 0..20 {
+            writer.line(format!("line {i}\n").as_bytes());
+        }
+        writer.flush(Duration::from_millis(20));
+        assert!(console.shown.lock().unwrap().is_empty());
+
+        drop(paused);
+        writer.flush(Duration::from_secs(10));
+        writer.line(b"after\n");
+        writer.flush(Duration::from_secs(10));
+        let shown = String::from_utf8(console.shown.lock().unwrap().clone()).unwrap();
+        assert!(shown.starts_with("line 0\nline 1\n"), "{shown}");
+        assert!(shown.contains("log lines not shown"), "{shown}");
+        assert!(shown.ends_with("---------\nafter\n"), "{shown}");
+    }
 
     #[test]
     fn formats_events_in_logcat_style() {

@@ -514,14 +514,17 @@ async fn main() {
         quiet: cli.quiet,
         file: cli.log_file.clone(),
         console_banner: matches!(cli.command, Command::Serve(_)),
+        console_thread: matches!(cli.command, Command::Serve(_)),
     }) {
         eprintln!("❌ {e:#}");
         std::process::exit(1);
     }
     if let Err(e) = run(cli).await {
         tracing::error!("{e:#}");
+        emdx_controller::log::flush_console();
         std::process::exit(1);
     }
+    emdx_controller::log::flush_console();
 }
 
 /// Saved settings. An unreadable file is reported but doesn't block

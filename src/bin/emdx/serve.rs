@@ -539,6 +539,7 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
             // graceful shutdown would wait for it forever: give requests a moment, then go
             tokio::spawn(async {
                 tokio::time::sleep(Duration::from_secs(2)).await;
+                emdx_controller::log::flush_console();
                 std::process::exit(0);
             });
         })

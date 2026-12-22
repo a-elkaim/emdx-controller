@@ -4,6 +4,10 @@ What changed in each version of emdx-controller (`emdx`). The format follows [Ke
 
 ## [Unreleased]
 
+### Fixed
+
+- `emdx serve` no longer freezes while its console takes no output, such as when text is selected in the Windows console (one click in the window is enough) or after Ctrl+S on Linux: the log lines wait, and the web interface keeps answering.
+
 ## [1.2.0] - 2026-12-17
 
 ### Added
