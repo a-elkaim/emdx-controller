@@ -20,7 +20,7 @@
 
 - Nothing to install besides Rust: the Bluetooth setup uses the Windows Bluetooth APIs (WinRT), the Wi-Fi list the WLAN service.
 - For first-time setup over Bluetooth only: a Bluetooth LE adapter, turned on (Settings → Bluetooth & devices). `emdx` answers the display's pairing itself (with the PIN on its screen), so no Windows pairing dialog appears, and it removes the pairing when the setup ends, like the app.
-- Settings live in `%APPDATA%\emdx\` (`EMDX_CONFIG` still overrides it). Files there are private to your Windows account through the folder's permissions (on Linux the files are made owner-only, `0600`, instead).
+- Settings live in `%APPDATA%\emdx\` (`--config-dir` or `EMDX_CONFIG` still overrides it). Files there are private to your Windows account through the folder's permissions (on Linux the files are made owner-only, `0600`, instead).
 - Windows Firewall asks, the first time, whether `emdx` may accept connections: allow it on private networks, as the displays fetch images from it (ports 6869-6879). The release binary includes the C runtime: no Visual C++ Redistributable is needed.
 
 ## Build

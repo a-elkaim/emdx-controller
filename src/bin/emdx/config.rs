@@ -1,6 +1,6 @@
 //! Saved CLI settings: named displays (`emdx add <name>`) and a default.
 //!
-//! Stored as JSON at `$EMDX_CONFIG`, else `$XDG_CONFIG_HOME/emdx/config.json`
+//! Stored as JSON in the folder of `--config-dir`, else at `$EMDX_CONFIG`, else `$XDG_CONFIG_HOME/emdx/config.json`
 //! (on Windows `%APPDATA%\emdx\config.json`),
 //! else `~/.config/emdx/config.json`, readable only by the owner (it holds PINs).
 //!
@@ -303,28 +303,55 @@ pub fn path_from(
     non_empty(home).map(|h| h.join(".config").join("emdx").join("config.json"))
 }
 
-#[cfg(not(windows))]
+/// The settings file in the folder of `--config-dir`, when given ([`use_dir`])
+static IN_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Keep the settings, and all that goes next to them, in `dir` (`--config-dir`), over
+/// the environment. Called once, at start-up; `dir` is created when first written to.
+pub fn use_dir(dir: &Path) -> Result<()> {
+    let _ = IN_DIR.set(path_in(dir)?);
+    Ok(())
+}
+
+fn path_in(dir: &Path) -> Result<PathBuf> {
+    let dir = std::path::absolute(dir)
+        .with_context(|| format!("invalid config folder {:?}", dir.display().to_string()))?;
+    if dir.exists() && !dir.is_dir() {
+        bail!("--config-dir takes a folder, and {} is a file", dir.display());
+    }
+    Ok(dir.join("config.json"))
+}
+
+/// Where the settings file is: `--config-dir`, else the environment
 pub fn default_path() -> Result<PathBuf> {
+    match IN_DIR.get() {
+        Some(path) => Ok(path.clone()),
+        None => path_from_env(),
+    }
+}
+
+#[cfg(not(windows))]
+fn path_from_env() -> Result<PathBuf> {
     let var = |k: &str| std::env::var(k).ok();
     path_from(
         var("EMDX_CONFIG").as_deref(),
         var("XDG_CONFIG_HOME").as_deref(),
         var("HOME").as_deref(),
     )
-    .context("cannot locate a config folder: set EMDX_CONFIG or HOME")
+    .context("cannot locate a config folder: pass --config-dir, or set EMDX_CONFIG or HOME")
 }
 
 /// `%APPDATA%\emdx\config.json` (APPDATA is Windows' XDG_CONFIG_HOME: the user's
 /// roaming settings, private to them), unless EMDX_CONFIG says otherwise
 #[cfg(windows)]
-pub fn default_path() -> Result<PathBuf> {
+fn path_from_env() -> Result<PathBuf> {
     let var = |k: &str| std::env::var(k).ok();
     path_from(
         var("EMDX_CONFIG").as_deref(),
         var("APPDATA").as_deref(),
         None,
     )
-    .context("cannot locate a config folder: set EMDX_CONFIG or APPDATA")
+    .context("cannot locate a config folder: pass --config-dir, or set EMDX_CONFIG or APPDATA")
 }
 
 /// An empty config when nothing has been saved yet.
@@ -706,6 +733,22 @@ mod tests {
             .unwrap();
         c.upsert("office", entry("10.0.0.2", None), false).unwrap();
         c
+    }
+
+    #[test]
+    fn config_dir_holds_the_settings_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(path_in(tmp.path()).unwrap(), tmp.path().join("config.json"));
+        // Not there yet: created when first saved to
+        let new = tmp.path().join("a").join("b");
+        let path = path_in(&new).unwrap();
+        save(&path, &CliConfig::default()).unwrap();
+        assert!(new.join("config.json").is_file());
+        // Relative to the current folder
+        assert!(path_in(Path::new("here")).unwrap().is_absolute());
+        // The file instead of its folder, or nothing
+        assert!(path_in(&path).is_err());
+        assert!(path_in(Path::new("")).is_err());
     }
 
     #[test]

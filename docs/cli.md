@@ -174,7 +174,14 @@ emdx displays edit lobby --host 192.168.1.60 --pin 654321 --mac ""   # change th
 emdx displays remove hall       # forget it in emdx only; the display is unchanged
 ```
 
-Each display is saved under a short name with its IP address, display PIN and MAC address. Commands use the **default** one (the first saved, or the one you choose), or another with `-d <name>` (or `EMDX_DISPLAY`). The list is stored in `~/.config/emdx/config.json` (or `$XDG_CONFIG_HOME/emdx/`, or the path in `EMDX_CONFIG`), readable only by you since it holds PINs, and is shared with the web interface.
+Each display is saved under a short name with its IP address, display PIN and MAC address. Commands use the **default** one (the first saved, or the one you choose), or another with `-d <name>` (or `EMDX_DISPLAY`). The list is stored in `~/.config/emdx/config.json` (or `$XDG_CONFIG_HOME/emdx/`, on Windows `%APPDATA%\emdx\`, or the file named by `EMDX_CONFIG`), readable only by you since it holds PINs, and is shared with the web interface.
+
+`--config-dir <folder>` keeps everything in another folder instead, for any command (it wins over `EMDX_CONFIG`): `config.json` and what goes next to it (web accounts and history, thumbnails, slideshows, the certificate). The folder is created when something is first saved. Pass the same one to `emdx serve` and to the other commands for them to share their displays:
+
+```bash
+emdx --config-dir ./office serve
+emdx --config-dir ./office displays
+```
 
 ## Factory reset, re-pair or reset a display
 
@@ -220,7 +227,8 @@ emdx wake --mac aa:bb:cc:dd:ee:ff
 
 ## Environment and short names
 
-- `EMDX_DISPLAY`, `EMDX_CONFIG`, `EMDX_CONTENT_HTTP`, `EMDX_LOG`, `EMDX_LOG_FILE` (and `EMDX_PORT`, `EMDX_BIND`, `EMDX_WIFI_SCAN_EVERY`, `EMDX_ALLOWED_HOSTS`, `EMDX_SECURE_COOKIE` for `emdx serve`) do what their flags do.
+- `EMDX_CONFIG` is the path of the settings **file** (`--config-dir` takes its folder, and wins).
+- `EMDX_DISPLAY`, `EMDX_CONTENT_HTTP`, `EMDX_LOG`, `EMDX_LOG_FILE` (and `EMDX_PORT`, `EMDX_BIND`, `EMDX_WIFI_SCAN_EVERY`, `EMDX_ALLOWED_HOSTS`, `EMDX_SECURE_COOKIE` for `emdx serve`) do what their flags do.
 - `LOCAL_IP` sets the address of this computer that displays connect back to (like `--local-ip`), for a computer with several networks.
 - A `.env` file in the current directory is read at start, so any of these can be set there.
 - Short names: `enable-ble` for `pairing-mode`, `poe` for `poe-plus` (and `--poe` for `setup --poe-plus`), `defaults` for `reset all`.

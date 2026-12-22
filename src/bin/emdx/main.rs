@@ -41,6 +41,10 @@ struct Cli {
     /// Saved display to use (default: the default display, see `emdx displays`)
     #[arg(short, long, global = true, env = "EMDX_DISPLAY")]
     display: Option<String>,
+    /// Folder of the saved displays, accounts, thumbnails, etc. (default: the one of
+    /// EMDX_CONFIG, else emdx's folder in your user settings); created if needed
+    #[arg(long, global = true, value_name = "DIR")]
+    config_dir: Option<std::path::PathBuf>,
     /// More diagnostic detail: -v info, -vv debug, -vvv trace (or set EMDX_LOG,
     /// e.g. EMDX_LOG=debug or EMDX_LOG=emdx_controller::mdc=trace)
     #[arg(short, long, global = true, action = clap::ArgAction::Count)]
@@ -547,6 +551,9 @@ pub(crate) fn label(t: &Target) -> String {
 }
 
 async fn run(cli: Cli) -> Result<()> {
+    if let Some(dir) = &cli.config_dir {
+        config::use_dir(dir)?;
+    }
     emdx_controller::cms::set_plain_http(cli.content_http);
     // One certificate for every emdx process: the display trusts only the last one pushed
     if let Ok(path) = config::default_path() {

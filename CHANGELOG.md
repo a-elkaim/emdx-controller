@@ -4,6 +4,10 @@ What changed in each version of emdx-controller (`emdx`). The format follows [Ke
 
 ## [Unreleased]
 
+### Added
+
+- `--config-dir <folder>`, for every command: keeps the saved displays and what goes next to them (web accounts, history, thumbnails, slideshows, certificate) in that folder. It wins over `EMDX_CONFIG`, which names the settings file.
+
 ## [1.2.1] - 2026-12-22
 
 ### Fixed
