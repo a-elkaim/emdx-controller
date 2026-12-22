@@ -4,6 +4,8 @@ What changed in each version of emdx-controller (`emdx`). The format follows [Ke
 
 ## [Unreleased]
 
+## [1.2.1] - 2026-12-22
+
 ### Fixed
 
 - `emdx serve` no longer freezes while its console takes no output, such as when text is selected in the Windows console (one click in the window is enough) or after Ctrl+S on Linux: the log lines wait, and the web interface keeps answering.
@@ -92,7 +94,8 @@ What changed in each version of emdx-controller (`emdx`). The format follows [Ke
 
 First release: the `emdx` command line and the `emdx serve` web interface for EMDX e-paper displays: setup over Bluetooth, images, slideshows and schedules, thumbnails, display settings, sleep and wake, resets, for Linux on x86_64 and arm64.
 
-[Unreleased]: https://github.com/a-elkaim/emdx-controller/compare/v1.2.0...HEAD
+[Unreleased]: https://github.com/a-elkaim/emdx-controller/compare/v1.2.1...HEAD
+[1.2.1]: https://github.com/a-elkaim/emdx-controller/compare/v1.2.0...v1.2.1
 [1.2.0]: https://github.com/a-elkaim/emdx-controller/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/a-elkaim/emdx-controller/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/a-elkaim/emdx-controller/releases/tag/v1.0.0
