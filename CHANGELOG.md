@@ -7,6 +7,7 @@ What changed in each version of emdx-controller (`emdx`). The format follows [Ke
 ### Fixed
 
 - `emdx serve` no longer freezes while its console takes no output, such as when text is selected in the Windows console (one click in the window is enough) or after Ctrl+S on Linux: the log lines wait, and the web interface keeps answering.
+- Bluetooth setup on Windows no longer gives up when Windows isn't done with the display's services after pairing ("subscribing to display notifications: Element not found", or "used by another process"): `emdx` looks the setup service up again until it opens, then reconnects once if it doesn't. It also closes what it opened before removing the pairing, so a failed setup doesn't get in the way of the next one.
 
 ## [1.2.0] - 2026-12-17
 

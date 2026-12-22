@@ -35,8 +35,8 @@ use windows::{
             GenericAttributeProfile::{
                 GattCharacteristic, GattCharacteristicProperties,
                 GattClientCharacteristicConfigurationDescriptorValue, GattCommunicationStatus,
-                GattDescriptor, GattDescriptorUuids, GattDeviceService, GattSession,
-                GattSharingMode, GattWriteOption,
+                GattDescriptor, GattDescriptorUuids, GattDeviceService, GattOpenStatus,
+                GattSession, GattSharingMode, GattWriteOption,
             },
         },
         Enumeration::{
@@ -60,8 +60,10 @@ use super::{
 const ADVERT_SCAN: Duration = Duration::from_secs(10);
 /// How long pairing may take (the passkey is answered at once, without a person)
 const PAIR_WAIT: Duration = Duration::from_secs(30);
-/// How long to look for the setup characteristic once paired
-const SERVICE_WAIT: Duration = Duration::from_secs(15);
+/// How long to try to open the setup service once paired
+const SERVICE_WAIT: Duration = Duration::from_secs(20);
+/// Left to Windows to finish removing a pairing before connecting again
+const UNPAIR_SETTLE: Duration = Duration::from_secs(2);
 
 /// `AA:BB:CC:DD:EE:FF` → the 48-bit address WinRT takes
 fn parse_address(address: &str) -> Result<u64> {
@@ -233,7 +235,10 @@ async fn unpair(device: &BluetoothLEDevice) {
         .and_then(|i| i.Pairing())
         .and_then(|p| p.UnpairAsync())
     {
-        let _ = tokio::time::timeout(Duration::from_secs(10), op.into_future()).await;
+        match tokio::time::timeout(Duration::from_secs(10), op.into_future()).await {
+            Ok(r) => tracing::debug!("removing the pairing: {:?}", r.and_then(|r| r.Status())),
+            Err(_) => tracing::debug!("removing the pairing didn't finish"),
+        }
     }
 }
 
@@ -317,65 +322,109 @@ fn status_text(status: GattCommunicationStatus) -> &'static str {
     }
 }
 
-/// Find the setup characteristic, asking the display itself (not Windows' cache,
-/// which may hold the services seen before pairing). It may only appear once the
-/// link is encrypted, so look again for a while before giving up.
-async fn find_characteristic(
+/// The setup service, opened: its characteristic, and its values being received
+type SetupService = (GattDeviceService, GattCharacteristic, win32::ValueEvents);
+
+/// Open the setup service and receive its values into `values`. Right after pairing,
+/// Windows is still (re)creating the device's services: one may be missing, vanish
+/// once found ("element not found") or be in use, so each try starts over from a
+/// service just looked up, with the previous one closed.
+async fn open_setup_service(
     device: &BluetoothLEDevice,
-) -> Result<(GattDeviceService, GattCharacteristic)> {
+    values: &win32::Values,
+) -> Result<SetupService> {
     let deadline = tokio::time::Instant::now() + SERVICE_WAIT;
     loop {
-        let mut problem = "the setup service is missing".to_string();
-        let services = device
-            .GetGattServicesForUuidWithCacheModeAsync(
-                guid(proto::SERVICE_UUID),
-                BluetoothCacheMode::Uncached,
-            )?
-            .await?;
-        if services.Status()? == GattCommunicationStatus::Success {
-            let services = services.Services()?;
-            for i in 0..services.Size()? {
-                let service = services.GetAt(i)?;
-                // Shared, before anything opens it exclusively: the Win32 GATT API
-                // opens it too, for the values ([`win32::ValueEvents`])
-                match service.OpenAsync(GattSharingMode::SharedReadAndWrite) {
-                    Ok(op) => tracing::debug!("opening the setup service: {:?}", op.await),
-                    Err(e) => tracing::debug!("opening the setup service: {e}"),
-                }
-                let chars = service
-                    .GetCharacteristicsForUuidWithCacheModeAsync(
-                        guid(proto::COMMAND_UUID),
-                        BluetoothCacheMode::Uncached,
-                    )?
-                    .await?;
-                if chars.Status()? != GattCommunicationStatus::Success {
-                    problem = format!(
-                        "reading its characteristics {}",
-                        status_text(chars.Status()?)
-                    );
-                    continue;
-                }
-                let chars = chars.Characteristics()?;
-                if chars.Size()? > 0 {
-                    return Ok((service, chars.GetAt(0)?));
-                }
-                problem = "the setup characteristic is missing".into();
-            }
-        } else {
-            problem = format!("reading its services {}", status_text(services.Status()?));
-        }
+        let problem = match try_setup_service(device, values).await {
+            Ok(opened) => return Ok(opened),
+            Err(e) => e,
+        };
+        tracing::debug!("opening the setup service: {problem:#}");
         let connected = device.ConnectionStatus()? == BluetoothConnectionStatus::Connected;
         if !connected || tokio::time::Instant::now() >= deadline {
-            bail!(
-                "the display's setup characteristic was not found ({problem}; {})",
-                if connected {
-                    "still connected"
-                } else {
-                    "the display disconnected"
-                }
-            );
+            return Err(problem.context(if connected {
+                "opening the display's setup service (still connected)"
+            } else {
+                "opening the display's setup service (the display disconnected)"
+            }));
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+/// One try of [`open_setup_service`], asking the display itself for its services (not
+/// Windows' cache, which may hold those seen before pairing)
+async fn try_setup_service(
+    device: &BluetoothLEDevice,
+    values: &win32::Values,
+) -> Result<SetupService> {
+    let services = device
+        .GetGattServicesForUuidWithCacheModeAsync(
+            guid(proto::SERVICE_UUID),
+            BluetoothCacheMode::Uncached,
+        )?
+        .await
+        .context("reading its services")?;
+    if services.Status()? != GattCommunicationStatus::Success {
+        bail!("reading its services {}", status_text(services.Status()?));
+    }
+    let services = services.Services()?;
+    let mut problem = anyhow!("the setup service is missing");
+    for i in 0..services.Size()? {
+        let service = services.GetAt(i)?;
+        match use_service(&service, values).await {
+            Ok((characteristic, events)) => return Ok((service, characteristic, events)),
+            Err(e) => {
+                // Left open, it could be what keeps the next try from opening it
+                let _ = service.Close();
+                problem = e;
+            }
+        }
+    }
+    Err(problem)
+}
+
+async fn use_service(
+    service: &GattDeviceService,
+    values: &win32::Values,
+) -> Result<(GattCharacteristic, win32::ValueEvents)> {
+    // Shared, before anything opens it otherwise: the Win32 GATT API opens it too,
+    // for the values ([`win32::ValueEvents`])
+    let opened = service
+        .OpenAsync(GattSharingMode::SharedReadAndWrite)?
+        .await
+        .context("opening it shared")?;
+    if opened != GattOpenStatus::Success && opened != GattOpenStatus::AlreadyOpened {
+        bail!("Windows didn't open it shared ({})", open_status_text(opened));
+    }
+    let chars = service
+        .GetCharacteristicsForUuidWithCacheModeAsync(
+            guid(proto::COMMAND_UUID),
+            BluetoothCacheMode::Uncached,
+        )?
+        .await
+        .context("reading its characteristics")?;
+    if chars.Status()? != GattCommunicationStatus::Success {
+        bail!("reading its characteristics {}", status_text(chars.Status()?));
+    }
+    let chars = chars.Characteristics()?;
+    if chars.Size()? == 0 {
+        bail!("the setup characteristic is missing");
+    }
+    let characteristic = chars.GetAt(0)?;
+    let events =
+        win32::ValueEvents::register(service, characteristic.AttributeHandle()?, values.clone())
+            .await
+            .context("subscribing to display notifications")?;
+    Ok((characteristic, events))
+}
+
+fn open_status_text(status: GattOpenStatus) -> &'static str {
+    match status {
+        GattOpenStatus::NotFound => "not found",
+        GattOpenStatus::SharingViolation => "in use by another program",
+        GattOpenStatus::AccessDenied => "access denied",
+        _ => "unspecified error",
     }
 }
 
@@ -411,6 +460,9 @@ pub struct WinrtLink {
 impl WinrtLink {
     /// Connect, pair if needed, and subscribe to the command characteristic.
     /// `passkey` answers the display's pairing request (the PIN on its screen).
+    ///
+    /// Failing after the display accepted the pairing, it starts over once, from a new
+    /// connection. A refused pairing is never tried again: the display counts them.
     pub async fn connect(
         address: &str,
         passkey: Option<u32>,
@@ -418,6 +470,28 @@ impl WinrtLink {
     ) -> Result<WinrtLink> {
         let addr = parse_address(address)?;
         check_adapter().await?;
+        let device = Self::pair_anew(addr, address, passkey, timeout).await?;
+        let first = match Self::open(device).await {
+            Ok(link) => return Ok(link),
+            Err(e) => e,
+        };
+        tracing::debug!("first Bluetooth connection: {first:#}");
+        crate::say!("🔄 Windows couldn't use the Bluetooth connection, connecting again...");
+        tokio::time::sleep(UNPAIR_SETTLE).await;
+        let device = Self::pair_anew(addr, address, passkey, timeout)
+            .await
+            .with_context(|| format!("trying again after a first failure ({first:#})"))?;
+        Self::open(device).await
+    }
+
+    /// Find the display and pair with it, without any earlier bond. A failure leaves
+    /// no connection or pairing behind.
+    async fn pair_anew(
+        addr: u64,
+        address: &str,
+        passkey: Option<u32>,
+        timeout: Duration,
+    ) -> Result<BluetoothLEDevice> {
         // Like the app, look for the display right before connecting
         match advert_of(addr, ADVERT_SCAN).await {
             Some(a) => tracing::debug!("setup advert of {address}: {a:?}"),
@@ -426,7 +500,28 @@ impl WinrtLink {
                 ADVERT_SCAN.as_secs()
             ),
         }
-        let device = tokio::time::timeout(timeout, async {
+        let mut device = Self::find(addr, address, timeout).await?;
+        // A bond from an earlier attempt: the display has forgotten it (it pairs anew
+        // every time), and stale keys would make the encryption fail
+        if is_paired(&device) {
+            unpair(&device).await;
+            // Its services go with the bond: start from a new device
+            let _ = device.Close();
+            tokio::time::sleep(UNPAIR_SETTLE).await;
+            device = Self::find(addr, address, timeout).await?;
+        }
+        crate::say!("🤝 Pairing with the display...");
+        if let Err(e) = pair(&device, passkey).await {
+            unpair(&device).await;
+            let _ = device.Close();
+            return Err(e.context(format!("pairing with {address}")));
+        }
+        crate::say!("🤝 Paired");
+        Ok(device)
+    }
+
+    async fn find(addr: u64, address: &str, timeout: Duration) -> Result<BluetoothLEDevice> {
+        tokio::time::timeout(timeout, async {
             BluetoothLEDevice::FromBluetoothAddressWithBluetoothAddressTypeAsync(
                 addr,
                 BluetoothAddressType::Public,
@@ -440,26 +535,31 @@ impl WinrtLink {
                 anyhow!("the display wasn't found; is it in setup (pairing) mode and in range?")
             })
         })
-        .with_context(|| format!("connecting to {address} over Bluetooth LE"))?;
-        // A bond from an earlier attempt: the display has forgotten it (it pairs anew
-        // every time), and stale keys would make the encryption fail
-        if is_paired(&device) {
-            unpair(&device).await;
-        }
-        // From here on, any failure must not leave a connection or a pairing behind
+        .with_context(|| format!("connecting to {address} over Bluetooth LE"))
+    }
+
+    /// The link over a device just paired. A failure leaves no connection or pairing
+    /// behind.
+    async fn open(device: BluetoothLEDevice) -> Result<WinrtLink> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let tx: win32::Values = Arc::new(Mutex::new(Some(tx)));
         let ready = async {
-            crate::say!("🤝 Pairing with the display...");
-            pair(&device, passkey)
-                .await
-                .with_context(|| format!("pairing with {address}"))?;
-            crate::say!("🤝 Paired");
             let session = GattSession::FromDeviceIdAsync(&device.BluetoothDeviceId()?)?.await?;
-            session.SetMaintainConnection(true)?;
-            let (service, characteristic) = find_characteristic(&device).await?;
-            Ok::<_, anyhow::Error>((session, service, characteristic))
+            let opened = async {
+                session.SetMaintainConnection(true)?;
+                open_setup_service(&device, &tx).await
+            }
+            .await;
+            match opened {
+                Ok(opened) => Ok((session, opened)),
+                Err(e) => {
+                    let _ = session.Close();
+                    Err(e)
+                }
+            }
         }
         .await;
-        let (session, service, characteristic) = match ready {
+        let (session, (service, characteristic, events)) = match ready {
             Ok(parts) => parts,
             Err(e) => {
                 unpair(&device).await;
@@ -472,54 +572,37 @@ impl WinrtLink {
             session,
             service,
             characteristic,
-            notifications: mpsc::unbounded_channel().1,
-            events: None,
+            notifications: rx,
+            events: Some(events),
             status_token: None,
         };
-        if let Err(e) = link.subscribe().await {
+        if let Err(e) = link.watch_disconnection(tx) {
             link.close().await;
             return Err(e);
         }
+        link.enable_notifications().await;
         // Let the display settle after pairing, like the BlueZ transport
         tokio::time::sleep(Duration::from_secs(1)).await;
         Ok(link)
     }
 
-    /// Indications (or notifications) of the characteristic into a channel, which
-    /// ends when the display disconnects.
+    /// End the channel of the values when the display disconnects.
     ///
-    /// They are read through the Win32 GATT API, not WinRT's `ValueChanged`: this
-    /// display's setup characteristic indicates without a CCCD (nothing to switch
-    /// on, as BlueZ and Android see it), and WinRT then drops every value, while the
-    /// Win32 event gets them (both seen on an EM32DX).
-    async fn subscribe(&mut self) -> Result<()> {
-        let (tx, rx) = mpsc::unbounded_channel();
-        let tx: win32::Values = Arc::new(Mutex::new(Some(tx)));
-        self.events = Some(
-            win32::ValueEvents::register(
-                &self.service,
-                self.characteristic.AttributeHandle()?,
-                tx.clone(),
-            )
-            .await
-            .context("subscribing to display notifications")?,
-        );
-        self.status_token = Some(
-            self.device
-                .ConnectionStatusChanged(&TypedEventHandler::new(
-                    move |device: Ref<BluetoothLEDevice>, _: Ref<IInspectable>| {
-                        if let Some(device) = device.as_ref() {
-                            if device.ConnectionStatus()? == BluetoothConnectionStatus::Disconnected
-                            {
-                                tx.lock().unwrap_or_else(|e| e.into_inner()).take();
-                            }
-                        }
-                        Ok(())
-                    },
-                ))?,
-        );
-        self.notifications = rx;
-        self.enable_notifications().await;
+    /// The values themselves are read through the Win32 GATT API, not WinRT's
+    /// `ValueChanged`: this display's setup characteristic indicates without a CCCD
+    /// (nothing to switch on, as BlueZ and Android see it), and WinRT then drops every
+    /// value, while the Win32 event gets them (both seen on an EM32DX).
+    fn watch_disconnection(&mut self, values: win32::Values) -> Result<()> {
+        self.status_token = Some(self.device.ConnectionStatusChanged(&TypedEventHandler::new(
+            move |device: Ref<BluetoothLEDevice>, _: Ref<IInspectable>| {
+                if let Some(device) = device.as_ref() {
+                    if device.ConnectionStatus()? == BluetoothConnectionStatus::Disconnected {
+                        values.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    }
+                }
+                Ok(())
+            },
+        ))?);
         Ok(())
     }
 
@@ -584,22 +667,30 @@ impl WinrtLink {
     }
 
     /// Disconnect and forget the bond (the app removes it too).
-    pub async fn close(self) {
+    pub async fn close(mut self) {
+        // First: Windows can't fully remove a device whose service is still open, and
+        // the next connection would find what is left of it
+        self.release();
         unpair(&self.device).await;
-        // Drop closes the session and the device
+        // Drop closes the device
     }
-}
 
-impl Drop for WinrtLink {
-    fn drop(&mut self) {
+    /// Close everything opened on the device (again is harmless)
+    fn release(&mut self) {
         // Before the service closes
         drop(self.events.take());
         if let Some(t) = self.status_token.take() {
             let _ = self.device.RemoveConnectionStatusChanged(t);
         }
+        let _ = self.service.Close();
         let _ = self.session.SetMaintainConnection(false);
         let _ = self.session.Close();
-        let _ = self.service.Close();
+    }
+}
+
+impl Drop for WinrtLink {
+    fn drop(&mut self) {
+        self.release();
         let _ = self.device.Close();
     }
 }
@@ -647,7 +738,7 @@ mod win32 {
         time::Duration,
     };
 
-    use anyhow::{bail, Result};
+    use anyhow::{bail, Context, Result};
     use tokio::sync::mpsc;
     use windows::Devices::Bluetooth::GenericAttributeProfile::GattDeviceService;
     use windows_sys::Win32::{
@@ -664,8 +755,8 @@ mod win32 {
     /// Where the values go; `None` once the display has disconnected
     pub(super) type Values = Arc<Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>>>;
 
-    /// How long Windows may take to make a newly paired service openable
-    const OPEN_WAIT: Duration = Duration::from_secs(10);
+    /// How long to try to open one service found (then the caller looks it up anew)
+    const OPEN_WAIT: Duration = Duration::from_secs(3);
 
     /// A registration, undone when dropped
     pub(super) struct ValueEvents {
@@ -683,7 +774,8 @@ mod win32 {
             values: Values,
         ) -> Result<ValueEvents> {
             let path: Vec<u16> = service
-                .DeviceId()?
+                .DeviceId()
+                .context("the setup service is gone")?
                 .to_string()
                 .encode_utf16()
                 .chain([0])
